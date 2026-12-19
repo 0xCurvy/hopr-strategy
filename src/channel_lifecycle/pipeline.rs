@@ -349,8 +349,15 @@ where
                         // apart from both: a channel-less peer with no probe history at all must
                         // not read as "measured dead" just because it's never had the chance to
                         // measure healthy.
+                        //
+                        // The probe rate alone has no latency term, unlike a normal combined
+                        // score, so a slow fallback-scored peer could otherwise outrank a faster
+                        // one in the same open-candidate ranking. Discounting it the same way the
+                        // graph discounts a link with confirmed delivery but no latency reading
+                        // keeps the two comparable.
                         let direct_score = e.immediate_qos().and_then(|qos| match qos.score() {
-                            Some(0.0) => qos.average_probe_rate(),
+                            Some(0.0) => probe_success_rate
+                                .map(|rate| rate * self.cfg.eligibility.starvation_fallback_latency_score),
                             other => other,
                         });
                         debug!(
