@@ -724,15 +724,7 @@ impl CurvyDepositPoolError {
             // Both are refusals made before this item's aggregation could be submitted. A
             // failure raised after an earlier chunk was submitted arrives as
             // `AfterSubmission`, so it is not mistaken for one of these.
-            Self::Adapter(error) => match adapter_error_class(error) {
-                Some(
-                    sdk::RsSdkCurvyAdapterError::NoFunding { .. }
-                    | sdk::RsSdkCurvyAdapterError::AllocationCancelled
-                    | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. },
-                ) => true,
-                Some(sdk::RsSdkCurvyAdapterError::Sdk(error)) => is_pre_submission_refusal(&error.to_string()),
-                _ => false,
-            },
+            Self::Adapter(error) => adapter_error_class(error).is_some_and(class_moved_no_funds),
             // A batch item rejected for naming another allocation never joined `allocate`, and a
             // funding transfer with no amount is refused before the adapter is touched.
             Self::MismatchedDepositData { .. } | Self::FundingTransferNeedsAmount | Self::SafeBalanceTooLow { .. } => {
@@ -840,6 +832,26 @@ pub fn is_out_of_funding(error: &StrategyError) -> bool {
 }
 
 /// The adapter error behind `error`, seen through the batch progress a later chunk's failure carries.
+/// Whether an adapter error of class `class` proves its call moved no funds: a refusal raised
+/// before anything of the call was submitted.
+fn class_moved_no_funds(class: &sdk::RsSdkCurvyAdapterError) -> bool {
+    match class {
+        sdk::RsSdkCurvyAdapterError::NoFunding { .. }
+        | sdk::RsSdkCurvyAdapterError::AllocationCancelled
+        | sdk::RsSdkCurvyAdapterError::BeforeSubmission { .. } => true,
+        sdk::RsSdkCurvyAdapterError::Sdk(error) => is_pre_submission_refusal(&error.to_string()),
+        _ => false,
+    }
+}
+
+/// Whether `error`, as an adapter returned it, proves its call moved no funds.
+fn adapter_error_moved_no_funds(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<sdk::RsSdkCurvyAdapterError>()
+        .map(sdk::RsSdkCurvyAdapterError::class)
+        .is_some_and(class_moved_no_funds)
+}
+
 fn adapter_error_class(error: &anyhow::Error) -> Option<&sdk::RsSdkCurvyAdapterError> {
     error
         .downcast_ref::<sdk::RsSdkCurvyAdapterError>()
@@ -1733,8 +1745,9 @@ where
     }
 
     /// The signing key and the unspent committed notes of the allocation `id`, without waiting
-    /// for a commitment, and whether the allocation was already swept: it had notes with value
-    /// and the chain has seen every one of them spent.
+    /// for a commitment, and whether the allocation was already swept: it had committed notes
+    /// with value, the chain has seen every one of them spent, and no note with value of it is
+    /// still waiting to commit.
     async fn sweepable_notes(
         &self,
         id: &PixAddressId,
@@ -1744,7 +1757,9 @@ where
         let committed = self.tracker.state.committed_notes(id)?;
         let had_value = committed.iter().any(|note| !note.deposit.amount.is_zero());
         let notes = self.reconcile_spent_notes(id, committed).await?;
-        let swept = had_value && notes.iter().all(|note| note.deposit.amount.is_zero());
+        let swept = had_value
+            && notes.iter().all(|note| note.deposit.amount.is_zero())
+            && !self.tracker.state.has_uncommitted_value(id)?;
         Ok((secret, notes, swept))
     }
 
@@ -1762,9 +1777,10 @@ where
 
     /// Sweeps `group` to `dst` in one multi-owner proof and returns one outcome per allocation.
     ///
-    /// When the proof fails before anything was submitted, each allocation of a group of several is
-    /// swept on its own by [`withdraw_deposit`](DepositPool::withdraw_deposit), so one allocation
-    /// that cannot be withdrawn does not fail the others.
+    /// When every attempt at the proof failed before anything was submitted, each allocation of a
+    /// group of several is swept on its own by [`withdraw_deposit`](DepositPool::withdraw_deposit),
+    /// so one allocation that cannot be withdrawn does not fail the others. Once an attempt may
+    /// have been submitted, the group fails together.
     async fn withdraw_owner_group(
         &self,
         group: Vec<(PixAddressId, &BjjKeypair, ScalarSigningKey, Vec<CommittedCurvyNote>)>,
@@ -1775,12 +1791,23 @@ where
             .iter()
             .map(|(id, _, secret, notes)| (*id, secret, notes.clone()))
             .collect::<Vec<_>>();
-        let outcome = match self
-            .retry_sweep_lag(&ids, || self.adapter.withdraw_owners(owners.clone(), dst))
-            .await
-        {
+        let maybe_submitted = std::sync::atomic::AtomicBool::new(false);
+        let attempt = || async {
+            let result = self.adapter.withdraw_owners(owners.clone(), dst).await;
+            if let Err(error) = &result
+                && !adapter_error_moved_no_funds(error)
+            {
+                maybe_submitted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            result
+        };
+        let outcome = match self.retry_sweep_lag(&ids, attempt).await {
             Ok(outcome) => outcome,
-            Err(error) if group.len() > 1 && error.moved_no_funds() => {
+            Err(error)
+                if group.len() > 1
+                    && !maybe_submitted.load(std::sync::atomic::Ordering::Relaxed)
+                    && error.moved_no_funds() =>
+            {
                 tracing::warn!(
                     %error,
                     allocations = ?ids,
@@ -2304,7 +2331,9 @@ where
     ) -> Result<Self::Receipt, Self::Error> {
         self.ensure_reconciled().await?;
         let (secret, mut notes, swept) = self.sweepable_notes(id, key).await?;
-        if swept {
+        // Only a full sweep counts as done once every note is spent; where the earlier withdrawal
+        // went is not checked.
+        if swept && amount.is_none() {
             return Ok(self.finish_landed_sweep(id, &notes)?);
         }
         if notes.is_empty() {

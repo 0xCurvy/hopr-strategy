@@ -2598,6 +2598,19 @@ fn record_committed_note(
     amount: u8,
     secret: u64,
 ) -> anyhow::Result<String> {
+    let note_id = record_owned_note(state, id, owner, amount, secret)?;
+    state.record_completion(&note_id, secret, &CurvyEventCursor::from(&position(2 * secret + 1)))?;
+    Ok(note_id)
+}
+
+/// Records an owned note of `amount` for `id` that has not committed yet, and returns its id.
+fn record_owned_note(
+    state: &impl CurvyDepositState,
+    id: PixAddressId,
+    owner: &BjjKeypair,
+    amount: u8,
+    secret: u64,
+) -> anyhow::Result<String> {
     let address = *owner.public();
     let note = KnownOwner::new(
         bjj_point(&address).map_err(anyhow::Error::msg)?,
@@ -2625,8 +2638,20 @@ fn record_committed_note(
         },
         &CurvyEventCursor::from(&position(2 * secret)),
     )?;
-    state.record_completion(&note_id, secret, &CurvyEventCursor::from(&position(2 * secret + 1)))?;
     Ok(note_id)
+}
+
+/// Marks every committed note of `id` as spent on chain.
+fn spend_committed_notes(harness: &Harness, id: &PixAddressId) -> anyhow::Result<()> {
+    for note in harness.pool.state().committed_notes(id)? {
+        let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
+        harness
+            .index
+            .spent_nullifiers
+            .lock()
+            .insert(format!("{nullifier:#066x}"));
+    }
+    Ok(())
 }
 
 /// `count` allocations, each with one committed note of ten.
@@ -2786,6 +2811,83 @@ async fn a_batch_sweep_counts_an_allocation_whose_notes_are_all_spent_as_swept()
     );
     assert!(harness.adapter.withdrawals.lock().is_empty());
     assert!(pool.state().committed_notes(&spent_id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spent_allocation_with_a_note_still_to_commit_is_not_counted_as_swept() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+        let pool = &harness.pool;
+        let keys = committed_allocations(pool.state(), 1)?;
+        let (id, owner) = &keys[0];
+        spend_committed_notes(&harness, id)?;
+        record_owned_note(pool.state(), *id, owner, 10, 7)?;
+
+        let result = if batch {
+            let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+            assert_eq!(outcomes.len(), 1);
+            outcomes.into_iter().next().expect("one outcome").map(|_| ())
+        } else {
+            pool.withdraw_deposit(id, owner, Address::from(SAFE), None).await
+        };
+        assert!(
+            matches!(result, Err(StrategyError::CriteriaNotSatisfied)),
+            "batch {batch}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_partial_withdrawal_is_not_answered_by_an_earlier_sweep() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 1)?;
+    let (id, owner) = &keys[0];
+    spend_committed_notes(&harness, id)?;
+
+    let result = pool.withdraw_deposit(id, owner, Address::from(SAFE), Some(ten())).await;
+
+    assert!(matches!(result, Err(StrategyError::CriteriaNotSatisfied)), "{result:?}");
+    assert!(harness.adapter.withdrawals.lock().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_proof_that_may_have_been_submitted_is_not_split_after_a_later_failure() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    {
+        let mut failures = adapter.owner_withdraw_failures.lock();
+        failures.push_back(sdk_failure("the Curvy relayer is unreachable: connection reset"));
+        failures.push_back(RsSdkCurvyAdapterError::BeforeSubmission {
+            source: anyhow::anyhow!("PIX withdrawal cannot spend the same note twice"),
+            out_of_funding: false,
+        });
+    }
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 2)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(
+        *harness.adapter.withdraw_attempts.lock(),
+        2,
+        "the unreachable relayer is retried"
+    );
+    assert!(outcomes.iter().all(Result::is_err), "{outcomes:?}");
+    assert!(
+        harness.adapter.withdrawals.lock().is_empty(),
+        "no allocation is swept on its own"
+    );
+    for (id, _) in &keys {
+        assert_eq!(
+            pool.state().committed_notes(id)?.len(),
+            1,
+            "a failed sweep keeps its notes"
+        );
+    }
     Ok(())
 }
 

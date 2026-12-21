@@ -449,6 +449,15 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// Loads complete committed notes for a reconstructed PIX allocation.
     fn committed_notes(&self, id: &PixAddressId) -> Result<Vec<CommittedCurvyNote>, CurvyStateError>;
 
+    /// Whether the PIX allocation `id` owns a note with value that has not committed yet.
+    ///
+    /// The default answers `true`: a store that does not override it never lets a sweep count an
+    /// allocation as already swept while one of its notes may still commit.
+    fn has_uncommitted_value(&self, id: &PixAddressId) -> Result<bool, CurvyStateError> {
+        let _ = id;
+        Ok(true)
+    }
+
     /// Removes notes after their nullifiers have been accepted by the SDK submission flow.
     fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError>;
 
@@ -788,6 +797,20 @@ impl CurvyDepositState for RedbCurvyDepositState {
             }
         }
         Ok(notes)
+    }
+
+    fn has_uncommitted_value(&self, id: &PixAddressId) -> Result<bool, CurvyStateError> {
+        let read = self.db.begin_read().map_err(state_db_error)?;
+        let table = read.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+        let (start, end) = session_note_range(id);
+        for entry in table.range(start..=end).map_err(state_db_error)? {
+            let (_, value) = entry.map_err(state_db_error)?;
+            let stored = decode_owned_note(&value.value())?;
+            if stored.leaf_index.is_none() && !stored.detected.deposit.amount.is_zero() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
