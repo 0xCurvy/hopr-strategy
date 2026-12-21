@@ -41,8 +41,9 @@ use hopr_api::{
 
 use super::{
     CommittedCurvyNote, CurvyDepositData, CurvyDepositPool, CurvyDepositPoolConfig, CurvyDepositState, CurvyEventKind,
-    CurvyIndexSource, CurvyNoteSource, CurvySdkAdapter, CurvyShielding, CurvyStateError, CurvySubmission,
-    CurvyWithdrawalOutcome, DetectedCurvyNote, OwnedCurvyDeposit, RedbCurvyDepositState, RsCoreCurvyNoteDetector,
+    CurvyIndexSource, CurvyNoteSource, CurvyOwnersWithdrawalOutcome, CurvySdkAdapter, CurvyShielding, CurvyStateError,
+    CurvySubmission, CurvyWithdrawalOutcome, DetectedCurvyNote, OwnedCurvyDeposit, RedbCurvyDepositState,
+    RsCoreCurvyNoteDetector,
     detect::{bjj_point, public_key_from_dec, scan_public_key_dec, shared_secret_from_scan_match},
     lifecycle::{CurvyLifecycleError, CurvyLifecycleTracker, ReplayFrom},
     sdk::{RsSdkCurvyAdapterError, ShieldResend},
@@ -1908,6 +1909,9 @@ impl CurvyIndexSource for ScriptedIndex {
     }
 }
 
+/// One recorded `withdraw_owners` call: the destination and, per allocation, its note count.
+type OwnerWithdrawal = (Address, Vec<(PixAddressId, usize)>);
+
 /// Records what the pool asked of the SDK instead of proving and submitting it.
 ///
 /// Fails with the SDK adapter's own error type, so that what the pool tells apart by type — a
@@ -1932,8 +1936,16 @@ struct RecordingAdapter {
     withdrawals: parking_lot::Mutex<Vec<(Address, usize)>>,
     /// How many upcoming `withdraw` calls answer "the index did not reconcile with the chain".
     sweep_lag_failures: parking_lot::Mutex<usize>,
-    /// Every `withdraw` call, successful or not.
+    /// Every `withdraw` and `withdraw_owners` call, successful or not.
     withdraw_attempts: parking_lot::Mutex<usize>,
+    /// Every successful `withdraw_owners` call: the destination and, per allocation, how many
+    /// notes it was given.
+    owner_withdrawals: parking_lot::Mutex<Vec<OwnerWithdrawal>>,
+    /// Every successful `withdraw_owners` call: per allocation, the public key of the secret its
+    /// notes were given with.
+    owner_signers: parking_lot::Mutex<Vec<Vec<(PixAddressId, curvy_core::babyjubjub::BabyJubPoint)>>>,
+    /// What the upcoming `withdraw_owners` calls fail with, in order.
+    owner_withdraw_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
     consistent: parking_lot::Mutex<bool>,
     resets: parking_lot::Mutex<usize>,
     /// Whether a shield is journalled as in flight, which a funding resumes.
@@ -2046,6 +2058,57 @@ impl CurvySdkAdapter for RecordingAdapter {
                         "0x{:064x}",
                         U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.id()))
                     )
+                })
+                .collect(),
+            withdrawn,
+        })
+    }
+
+    async fn withdraw_owners(
+        &self,
+        owners: Vec<(PixAddressId, &ScalarSigningKey, Vec<CommittedCurvyNote>)>,
+        dst: Address,
+    ) -> Result<CurvyOwnersWithdrawalOutcome, Self::Error> {
+        *self.withdraw_attempts.lock() += 1;
+        {
+            let mut lagging = self.sweep_lag_failures.lock();
+            if *lagging > 0 {
+                *lagging -= 1;
+                return Err(sdk_failure(INDEX_LAG));
+            }
+        }
+        if let Some(error) = self.owner_withdraw_failures.lock().pop_front() {
+            return Err(error);
+        }
+        self.owner_withdrawals
+            .lock()
+            .push((dst, owners.iter().map(|(id, _, notes)| (*id, notes.len())).collect()));
+        self.owner_signers.lock().push(
+            owners
+                .iter()
+                .map(|(id, secret, _)| (*id, *secret.verifying_key()))
+                .collect(),
+        );
+        let withdrawn = owners
+            .iter()
+            .flat_map(|(_, _, notes)| notes)
+            .fold(HoprBalance::zero(), |total, note| total + note.deposit.amount);
+        Ok(CurvyOwnersWithdrawalOutcome {
+            // Like the SDK adapter, zero-amount notes are left out of the withdrawal.
+            spent_note_ids: owners
+                .iter()
+                .map(|(id, _, notes)| {
+                    let spent = notes
+                        .iter()
+                        .filter(|note| !note.deposit.amount.is_zero())
+                        .map(|note| {
+                            format!(
+                                "0x{:064x}",
+                                U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.id()))
+                            )
+                        })
+                        .collect();
+                    (*id, spent)
                 })
                 .collect(),
             withdrawn,
@@ -2526,6 +2589,274 @@ async fn a_sweep_removes_zero_amount_notes_from_the_store() -> anyhow::Result<()
     Ok(())
 }
 
+/// Records a committed note of `amount` for allocation `id`, owned by `owner`, straight into the
+/// pool's state. `secret` keeps the note ids of one test apart.
+fn record_committed_note(
+    state: &impl CurvyDepositState,
+    id: PixAddressId,
+    owner: &BjjKeypair,
+    amount: u8,
+    secret: u64,
+) -> anyhow::Result<String> {
+    let address = *owner.public();
+    let note = KnownOwner::new(
+        bjj_point(&address).map_err(anyhow::Error::msg)?,
+        Bn254Fr::from_fr(curvy_core::Fr::from(secret)),
+    )
+    .note(
+        curvy_core::Fr::from(amount),
+        curvy_core::Fr::from(4_u8),
+        (curvy_core::Fr::from(1_u8), curvy_core::Fr::from(2_u8)),
+        curvy_core::Fr::from(3_u8),
+    );
+    let note_id = format!(
+        "0x{:064x}",
+        U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.id()))
+    );
+    state.record_owned_candidate(
+        &note_id,
+        DetectedCurvyNote {
+            deposit: OwnedCurvyDeposit {
+                id,
+                address,
+                amount: HoprBalance::from(U256::from(amount)),
+            },
+            note,
+        },
+        &CurvyEventCursor::from(&position(2 * secret)),
+    )?;
+    state.record_completion(&note_id, secret, &CurvyEventCursor::from(&position(2 * secret + 1)))?;
+    Ok(note_id)
+}
+
+/// `count` allocations, each with one committed note of ten.
+fn committed_allocations(
+    state: &impl CurvyDepositState,
+    count: u32,
+) -> anyhow::Result<Vec<(PixAddressId, BjjKeypair)>> {
+    (1..=count)
+        .map(|index| {
+            let id = pix_id(index);
+            let owner = BjjKeypair::random();
+            record_committed_note(state, id, &owner, 10, u64::from(index))?;
+            Ok((id, owner))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_sweep_withdraws_every_owner_in_one_proof() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 3)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(Result::is_ok), "every allocation is swept");
+    assert_eq!(
+        harness.adapter.owner_withdrawals.lock().as_slice(),
+        &[(
+            Address::from(SAFE),
+            keys.iter().map(|(id, _)| (*id, 1)).collect::<Vec<_>>()
+        )]
+    );
+    let signers = keys
+        .iter()
+        .map(|(id, key)| {
+            let secret = super::detect::bjj_secret(key).map_err(anyhow::Error::msg)?;
+            Ok((*id, *secret.verifying_key()))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert_eq!(
+        harness.adapter.owner_signers.lock().as_slice(),
+        &[signers],
+        "each allocation's notes are signed with its own key"
+    );
+    assert!(
+        harness.adapter.withdrawals.lock().is_empty(),
+        "no allocation is swept on its own"
+    );
+    for (id, _) in &keys {
+        assert!(pool.state().committed_notes(id)?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_sweep_starts_a_new_proof_past_ten_notes() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 12)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert!(outcomes.iter().all(Result::is_ok));
+    let proofs = harness
+        .adapter
+        .owner_withdrawals
+        .lock()
+        .iter()
+        .map(|(_, owners)| owners.len())
+        .collect::<Vec<_>>();
+    assert_eq!(proofs, vec![10, 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_batch_proof_fails_each_of_its_allocations_and_keeps_their_notes() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .owner_withdraw_failures
+        .lock()
+        .push_back(sdk_failure("relayer refused the withdrawal"));
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 2)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes.iter().all(Result::is_err),
+        "the proof's allocations fail together"
+    );
+    for (id, _) in &keys {
+        assert_eq!(
+            pool.state().committed_notes(id)?.len(),
+            1,
+            "a failed sweep keeps its notes"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_proof_that_fails_before_submission_sweeps_its_allocations_one_by_one() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    adapter
+        .owner_withdraw_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::BeforeSubmission {
+            source: anyhow::anyhow!("PIX withdrawal cannot spend the same note twice"),
+            out_of_funding: false,
+        });
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 3)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    assert!(harness.adapter.owner_withdrawals.lock().is_empty());
+    assert_eq!(
+        harness.adapter.withdrawals.lock().len(),
+        3,
+        "each allocation is swept on its own"
+    );
+    for (id, _) in &keys {
+        assert!(pool.state().committed_notes(id)?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_sweep_counts_an_allocation_whose_notes_are_all_spent_as_swept() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 2)?;
+    let (spent_id, _) = keys[0];
+    let note = &pool.state().committed_notes(&spent_id)?[0];
+    let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
+    harness
+        .index
+        .spent_nullifiers
+        .lock()
+        .insert(format!("{nullifier:#066x}"));
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    assert_eq!(
+        harness.adapter.owner_withdrawals.lock().as_slice(),
+        &[(Address::from(SAFE), vec![(keys[1].0, 1)])],
+        "only the allocation with an unspent note is withdrawn"
+    );
+    assert!(harness.adapter.withdrawals.lock().is_empty());
+    assert!(pool.state().committed_notes(&spent_id)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_sweep_takes_an_allocation_listed_twice_once() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let mut keys = committed_allocations(pool.state(), 2)?;
+    keys.push(keys[0].clone());
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 2, "one outcome per allocation");
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    assert_eq!(
+        harness.adapter.owner_withdrawals.lock().as_slice(),
+        &[(Address::from(SAFE), vec![(keys[0].0, 1), (keys[1].0, 1)])]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_sweep_waits_out_index_lag() -> anyhow::Result<()> {
+    let adapter = RecordingAdapter::consistent();
+    *adapter.sweep_lag_failures.lock() = 1;
+    let harness = harness(adapter, Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let keys = committed_allocations(pool.state(), 2)?;
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert!(outcomes.iter().all(Result::is_ok));
+    assert_eq!(*harness.adapter.withdraw_attempts.lock(), 2);
+    assert_eq!(harness.adapter.owner_withdrawals.lock().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_sweep_leaves_an_uncommitted_allocation_to_the_single_path() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let mut keys = committed_allocations(pool.state(), 1)?;
+    let empty = pix_id(9);
+    keys.push((empty, BjjKeypair::random()));
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(
+        harness.adapter.owner_withdrawals.lock().as_slice(),
+        &[(Address::from(SAFE), vec![(keys[0].0, 1)])]
+    );
+    let swept = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok().map(|(id, _)| *id))
+        .collect::<Vec<_>>();
+    assert_eq!(swept, vec![keys[0].0]);
+    // `CriteriaNotSatisfied`, as for a single sweep: the strategy keeps the key for a retry.
+    assert!(
+        outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Err(StrategyError::CriteriaNotSatisfied)))
+    );
+    Ok(())
+}
+
+#[test]
+fn packing_fills_each_proof_before_starting_the_next() {
+    let packed = super::pack_by_slots(vec![("a", 4), ("b", 4), ("c", 3), ("d", 2), ("e", 10)], 10);
+    assert_eq!(packed, vec![vec!["a", "b", "d"], vec!["c"], vec!["e"]]);
+}
+
 #[tokio::test]
 async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
@@ -2550,9 +2881,16 @@ async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Re
         .insert(format!("{nullifier:#066x}"));
 
     let result = pool.withdraw_deposit(&id, &owner, Address::from(SAFE), None).await;
-    assert!(matches!(result, Err(StrategyError::CriteriaNotSatisfied)), "{result:?}");
+    assert!(
+        result.is_ok(),
+        "an allocation whose notes are all spent was swept: {result:?}"
+    );
     assert!(harness.adapter.withdrawals.lock().is_empty());
     assert!(pool.state().committed_notes(&id)?.is_empty());
+    assert!(
+        pool.state().scan_secret(&id)?.is_none(),
+        "the swept allocation's scan secret is dropped"
+    );
     Ok(())
 }
 
