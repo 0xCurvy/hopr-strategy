@@ -75,6 +75,9 @@ pub(super) const LEGACY_SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::S
 const REPLAY_FLOOR_KEY_SIZE: usize = PixAddressId::SIZE + 1;
 const REPLAY_FLOORS_TABLE: TableDefinition<[u8; REPLAY_FLOOR_KEY_SIZE], Vec<u8>> =
     TableDefinition::new("curvy_pix_replay_floors");
+/// What each allocation's deposit is worth, big-endian. See [`CurvyDepositState::expected_amount`].
+const EXPECTED_AMOUNTS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], [u8; 32]> =
+    TableDefinition::new("curvy_pix_expected_amounts");
 /// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
 /// floor sits this far before the pending cursor, and a cursor whose block was reorganised away is
 /// rescanned from this far before it, so that a reorganisation cannot place an event just before
@@ -326,6 +329,15 @@ fn owned_note_key(id: &PixAddressId, note_id: &str) -> Result<[u8; OWNED_NOTE_KE
     Ok(key)
 }
 
+fn decode_amount(encoded: &[u8; 32]) -> HoprBalance {
+    HoprBalance::from(U256::from_be_bytes(encoded))
+}
+
+/// `amount` less `paid`, and zero once more than that is paid.
+fn less(amount: HoprBalance, paid: HoprBalance) -> HoprBalance {
+    HoprBalance::from(amount.amount().saturating_sub(paid.amount()))
+}
+
 fn session_note_range(id: &PixAddressId) -> ([u8; OWNED_NOTE_KEY_SIZE], [u8; OWNED_NOTE_KEY_SIZE]) {
     let mut start = [0_u8; OWNED_NOTE_KEY_SIZE];
     let mut end = [u8::MAX; OWNED_NOTE_KEY_SIZE];
@@ -462,25 +474,50 @@ pub trait CurvyDepositState: Send + Sync + 'static {
         Ok(true)
     }
 
-    /// Settles a landed sweep of `id`, whose spent notes are `spent_note_ids`, and returns whether
-    /// the allocation is empty: it owns no other note with value, committed or not.
+    /// Remembers that the deposit of `id` is worth `amount`, in place of any amount stored before.
     ///
-    /// Everything the store has for an empty allocation is removed: its notes, its scan secret
-    /// and its replay floors. An override must do that atomically with the check. For any other
-    /// allocation nothing is removed: its spent notes tell a retry what has landed.
+    /// The default stores nothing.
+    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<(), CurvyStateError> {
+        let _ = (id, amount);
+        Ok(())
+    }
+
+    /// What the notes of `id` still in the store have to be worth before the allocation can count
+    /// as swept: the amount given to [`store_expected_amount`](Self::store_expected_amount), less
+    /// the notes taken by [`remove_spent_notes`](Self::remove_spent_notes). `None`, the default,
+    /// if no amount was stored.
+    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Settles a landed sweep of `id`, whose spent notes are `spent_note_ids`, and returns whether
+    /// the allocation is empty: it owns no other note with value, committed or not, and its spent
+    /// notes are worth its [`expected_amount`](Self::expected_amount).
+    ///
+    /// Everything the store has for an empty allocation is removed: its notes, its scan secret,
+    /// its replay floors and its expected amount. An override must do that atomically with the
+    /// check. For any other allocation nothing is removed: its spent notes tell a retry what has
+    /// landed.
     ///
     /// The default is not atomic and sees committed notes only.
     fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
+        let expected = self.expected_amount(id)?.unwrap_or_default();
         let mut removed = spent_note_ids.to_vec();
+        let mut spent = HoprBalance::zero();
         for note in self.committed_notes(id)? {
             let note_id = committed_note_id(&note);
             if spent_note_ids.contains(&note_id) {
+                spent += note.deposit.amount;
                 continue;
             }
             if has_value(&note) {
                 return Ok(false);
             }
             removed.push(note_id);
+        }
+        if spent < expected {
+            return Ok(false);
         }
         self.remove_spent_notes(id, &removed)?;
         // The notes are gone, so a failure here must not make the landed sweep fail; a leftover
@@ -492,6 +529,9 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     }
 
     /// Removes notes after their nullifiers have been accepted by the SDK submission flow.
+    ///
+    /// A store that keeps an [`expected_amount`](Self::expected_amount) lowers it by what the
+    /// removed notes are worth.
     fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError>;
 
     /// The ids (`0x`-prefixed 32-byte hex) of every note this store believes it owns.
@@ -504,7 +544,8 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// The scan secret stored for `id`, if [`store_scan_secret`](Self::store_scan_secret) ran.
     fn scan_secret(&self, id: &PixAddressId) -> Result<Option<CurvyScanSecret>, CurvyStateError>;
 
-    /// Forgets the scan secret for `id`, once nothing can arrive for it any more.
+    /// Forgets the scan secret and the expected amount for `id`, once nothing can arrive for it
+    /// any more.
     fn remove_scan_secret(&self, id: &PixAddressId) -> Result<(), CurvyStateError>;
 
     /// Where a historical replay for `id` has to start in the `kind` family: no later than the
@@ -533,8 +574,8 @@ pub trait CurvyDepositState: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Drops everything that describes a particular chain — cursors, notes and scan secrets — so
-    /// the store can be reused against a chain that knows none of it. See
+    /// Drops everything that describes a particular chain — cursors, notes, scan secrets and
+    /// expected amounts — so the store can be reused against a chain that knows none of it. See
     /// [`CurvyDepositPool`](super::CurvyDepositPool) for when that is decided.
     fn wipe_chain_state(&self) -> Result<(), CurvyStateError>;
 }
@@ -595,6 +636,7 @@ impl RedbCurvyDepositState {
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)?;
         Ok(Self {
             db: Arc::new(db),
@@ -674,7 +716,7 @@ impl RedbCurvyDepositState {
         Ok(())
     }
 
-    /// Removes the scan secret and the replay floors of `id` within `write`.
+    /// Removes the scan secret, the replay floors and the expected amount of `id` within `write`.
     fn remove_scan_secret_tx(write: &redb::WriteTransaction, id: &PixAddressId) -> Result<(), CurvyStateError> {
         let mut table = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         table.remove(id_bytes(id)).map_err(state_db_error)?;
@@ -682,6 +724,8 @@ impl RedbCurvyDepositState {
         for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
             floors.remove(replay_floor_key(id, kind)).map_err(state_db_error)?;
         }
+        let mut expected = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        expected.remove(id_bytes(id)).map_err(state_db_error)?;
         Ok(())
     }
 
@@ -887,15 +931,26 @@ impl CurvyDepositState for RedbCurvyDepositState {
         let mut owned = Vec::new();
         {
             let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+            let expected = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+            let mut missing = expected
+                .get(id_bytes(id))
+                .map_err(state_db_error)?
+                .map(|value| decode_amount(&value.value()))
+                .unwrap_or_default();
             let (start, end) = session_note_range(id);
             for entry in notes.range(start..=end).map_err(state_db_error)? {
                 let (key, value) = entry.map_err(state_db_error)?;
                 let key = key.value();
-                if !spent.contains(&key) && !decode_owned_note(&value.value())?.detected.deposit.amount.is_zero() {
+                let amount = decode_owned_note(&value.value())?.detected.deposit.amount;
+                if !spent.contains(&key) && !amount.is_zero() {
                     // Dropping `write` aborts it.
                     return Ok(false);
                 }
+                missing = less(missing, amount);
                 owned.push(format!("0x{}", const_hex::encode(&key[PixAddressId::SIZE..])));
+            }
+            if !missing.is_zero() {
+                return Ok(false);
             }
         }
         Self::remove_notes_tx(&write, id, &owned)?;
@@ -906,8 +961,46 @@ impl CurvyDepositState for RedbCurvyDepositState {
 
     fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+            let mut table = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+            let expected = table
+                .get(id_bytes(id))
+                .map_err(state_db_error)?
+                .map(|value| decode_amount(&value.value()));
+            if let Some(mut expected) = expected {
+                for note_id in note_ids {
+                    if let Some(note) = notes.get(owned_note_key(id, note_id)?).map_err(state_db_error)? {
+                        expected = less(expected, decode_owned_note(&note.value())?.detected.deposit.amount);
+                    }
+                }
+                table
+                    .insert(id_bytes(id), expected.amount().to_be_bytes())
+                    .map_err(state_db_error)?;
+            }
+        }
         Self::remove_notes_tx(&write, id, note_ids)?;
         write.commit().map_err(state_db_error)
+    }
+
+    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let mut table = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+            table
+                .insert(id_bytes(id), amount.amount().to_be_bytes())
+                .map_err(state_db_error)?;
+        }
+        write.commit().map_err(state_db_error)
+    }
+
+    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
+        let read = self.db.begin_read().map_err(state_db_error)?;
+        let table = read.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        Ok(table
+            .get(id_bytes(id))
+            .map_err(state_db_error)?
+            .map(|value| decode_amount(&value.value())))
     }
 
     fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError> {
@@ -997,11 +1090,13 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.delete_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.delete_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.delete_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.delete_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)
     }
 }

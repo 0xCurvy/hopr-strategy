@@ -1651,6 +1651,7 @@ where
     ) -> Result<StoredNotes, CurvyDepositPoolError> {
         let mut stored = StoredNotes {
             secret: Self::bjj_secret(key)?,
+            expected: self.tracker.state.expected_amount(id)?.unwrap_or_default(),
             unspent: Vec::new(),
             spent: Vec::new(),
         };
@@ -1774,12 +1775,15 @@ where
         let mut timed_out = false;
         let stored = loop {
             let stored = self.stored_notes(id, key, known_spent).await?;
-            if stored.unspent.iter().any(has_value) {
+            // The deposit may come in several notes. A full sweep takes them together, or what
+            // there is of them when the wait ends.
+            if stored.unspent.iter().any(has_value) && (!full || timed_out || stored.is_complete()) {
                 break stored;
             }
             // Every note with value is spent: an earlier withdrawal landed and its outcome was
             // lost. Where it went is not checked.
             if full
+                && stored.is_complete()
                 && stored.spent_by(key.public())
                 && !self
                     .tracker
@@ -1793,19 +1797,23 @@ where
                         tracing::warn!(allocation = ?id, "could not look for other notes of a spent allocation in time");
                         return Err(StrategyError::CriteriaNotSatisfied);
                     }
-                } else if self.settle_sweep(id, &stored.spent_ids())? {
+                    // Read again what the scan has added.
+                    continue;
+                }
+                if self.settle_sweep(id, &stored.spent_ids())? {
                     tracing::info!(allocation = ?id, "Curvy PIX allocation was already swept");
                     return Ok(());
                 }
-                // Read again what the scan, or a note arriving since, has added.
-                continue;
+                // A note arrived since the store was read: wait until it is committed.
             }
             if timed_out {
                 tracing::debug!(allocation = ?id, "no committed Curvy notes to sweep yet");
                 return Err(StrategyError::CriteriaNotSatisfied);
             }
             // The store is read once more after a timeout.
-            timed_out = !self.await_commitment(id, *key.public(), &stored, deadline).await?;
+            let beyond = stored.committed() + HoprBalance::from(U256::one());
+            let minimum = if full { beyond.max(stored.expected) } else { beyond };
+            timed_out = !self.await_commitment(id, *key.public(), minimum, deadline).await?;
         };
         let outcome = self
             .retry_sweep_lag(std::slice::from_ref(id), || {
@@ -1828,7 +1836,11 @@ where
             return Ok(());
         }
         if full {
-            tracing::warn!(allocation = ?id, "the swept allocation owns another note; its key is kept for the next sweep");
+            tracing::warn!(
+                allocation = ?id,
+                expected = %stored.expected,
+                "the swept allocation owns another note or was not paid in full; its key is kept for the next sweep"
+            );
             return Err(StrategyError::CriteriaNotSatisfied);
         }
         // The rest of a partial withdrawal is withdrawn by a later call, which must not take the
@@ -1844,8 +1856,8 @@ where
     /// so one allocation that cannot be withdrawn does not fail the others. Once an attempt may
     /// have been submitted, the group fails together.
     ///
-    /// An allocation that owns another note with value once the proof has landed gets no outcome
-    /// here: it is added to `alone` with its spent notes, for the caller to sweep.
+    /// An allocation that owns another note with value once the proof has landed, or that was not
+    /// paid in full, gets no outcome here: it is added to `alone` with its spent notes, for the caller to sweep.
     async fn withdraw_owner_group<'k>(
         &self,
         group: Vec<(PixAddressId, &'k BjjKeypair, StoredNotes)>,
@@ -1924,9 +1936,9 @@ where
         outcomes
     }
 
-    /// Waits, until `deadline`, for a committed note of `id` beyond those in `stored`, using the
+    /// Waits, until `deadline`, for the committed notes of `id` to be worth `minimum`, using the
     /// same discovery path as [`notify_deposit`](DepositPool::notify_deposit). Returns whether
-    /// there is one, at once if it is already there.
+    /// they are, at once if they already were.
     ///
     /// Only possible on the node that generated the allocation's deposit data, since that is
     /// where the scan secret lives; anywhere else there is nothing to wait with.
@@ -1934,17 +1946,10 @@ where
         &self,
         id: &PixAddressId,
         address: BjjPublicKey,
-        stored: &StoredNotes,
+        minimum: HoprBalance,
         deadline: tokio::time::Instant,
     ) -> Result<bool, CurvyDepositPoolError> {
-        let beyond = stored
-            .unspent
-            .iter()
-            .chain(&stored.spent)
-            .fold(HoprBalance::from(U256::one()), |total, note| {
-                total + note.deposit.amount
-            });
-        let Some(receiver) = self.watch_allocation(id, address, beyond)? else {
+        let Some(receiver) = self.watch_allocation(id, address, minimum)? else {
             return Ok(false);
         };
         match tokio::time::timeout_at(deadline, receiver).await {
@@ -2136,6 +2141,8 @@ fn is_lag_worth_waiting_for(error: &(dyn std::error::Error + 'static), poll: Dur
 /// tell that a withdrawal landed whose outcome was lost.
 struct StoredNotes {
     secret: ScalarSigningKey,
+    /// See [`CurvyDepositState::expected_amount`]; zero if the store has none.
+    expected: HoprBalance,
     unspent: Vec<CommittedCurvyNote>,
     spent: Vec<CommittedCurvyNote>,
 }
@@ -2143,6 +2150,19 @@ struct StoredNotes {
 impl StoredNotes {
     fn spent_ids(&self) -> Vec<String> {
         self.spent.iter().map(committed_note_id).collect()
+    }
+
+    /// What the notes are worth together, spent ones included.
+    fn committed(&self) -> HoprBalance {
+        self.unspent
+            .iter()
+            .chain(&self.spent)
+            .fold(HoprBalance::zero(), |total, note| total + note.deposit.amount)
+    }
+
+    /// Whether the notes make up the whole expected deposit.
+    fn is_complete(&self) -> bool {
+        self.committed() >= self.expected
     }
 
     /// Whether there are spent notes with value, all of them spendable by `owner`.
@@ -2398,6 +2418,9 @@ where
 
     /// Registers the allocation with the discovery task and resolves once its notes are committed
     /// and final, or fails after [`CurvyDepositPoolConfig::max_deposit_tracking_time`].
+    ///
+    /// `min_amount` is also what [`withdraw_deposit`](DepositPool::withdraw_deposit) takes the
+    /// whole deposit to be worth, in however many notes it comes.
     fn notify_deposit(
         &self,
         id: PixAddressId,
@@ -2410,6 +2433,12 @@ where
             .scan_secret(&id)
             .map_err(CurvyDepositPoolError::from)?
             .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
+        // Durable before the deposit can be swept: a sweep must not count the allocation as
+        // empty while part of the deposit is still to come.
+        self.tracker
+            .state
+            .store_expected_amount(&id, min_amount)
+            .map_err(CurvyDepositPoolError::from)?;
         let receiver = self
             .tracker
             .watch(id, dst, scan_secret, min_amount)
@@ -2429,7 +2458,10 @@ where
     ///
     /// An allocation with nothing committed yet fails with [`StrategyError::CriteriaNotSatisfied`]
     /// — never `Ok` — because the strategy deletes the persisted recovery key on success, and a
-    /// note that commits later would then be unsweepable.
+    /// note that commits later would then be unsweepable. The same error is returned after a full
+    /// sweep of notes worth less than the deposit announced to
+    /// [`notify_deposit`](DepositPool::notify_deposit): the rest may still come. Such a sweep
+    /// first waits for the rest, up to [`CurvyDepositPoolConfig::max_deposit_tracking_time`].
     async fn withdraw_deposit(
         &self,
         id: &PixAddressId,
@@ -2480,7 +2512,8 @@ where
                 match self.stored_notes(&id, key, &[]).await {
                     Ok(stored) => {
                         let slots = stored.unspent.iter().filter(|note| has_value(note)).count();
-                        if slots == 0 || slots > sdk::MAX_WITHDRAWAL_INPUTS {
+                        // One still waiting for a part of its deposit must not hold up the others.
+                        if slots == 0 || slots > sdk::MAX_WITHDRAWAL_INPUTS || !stored.is_complete() {
                             alone.push((id, key, Vec::new()));
                         } else if slots > free {
                             next.push_back((id, key));
