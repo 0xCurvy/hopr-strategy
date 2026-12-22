@@ -47,7 +47,9 @@ use hopr_api::{
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::{CommittedCurvyNote, DetectedCurvyNote, OwnedCurvyDeposit, detect::parse_curvy_note_id};
+use super::{
+    CommittedCurvyNote, DetectedCurvyNote, OwnedCurvyDeposit, committed_note_id, detect::parse_curvy_note_id, has_value,
+};
 use crate::pix::store::{
     private_db::open_private_database,
     sealed::{PasswordSlots, SEALED_32_SIZE, Sealer, UnlockError},
@@ -449,12 +451,43 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// Loads complete committed notes for a reconstructed PIX allocation.
     fn committed_notes(&self, id: &PixAddressId) -> Result<Vec<CommittedCurvyNote>, CurvyStateError>;
 
-    /// Whether the PIX allocation `id` owns a note with value that has not committed yet.
+    /// Whether the PIX allocation `id` owns a note with value, committed or not, other than
+    /// `note_ids`.
     ///
-    /// The default answers `true`: a store that does not override it never lets a sweep count an
-    /// allocation as already swept while one of its notes may still commit.
-    fn has_uncommitted_value(&self, id: &PixAddressId) -> Result<bool, CurvyStateError> {
-        let _ = id;
+    /// An override must answer from one consistent view of the store, so that a note committing
+    /// meanwhile is always counted. The default answers `true`: a store that does not override it
+    /// never lets a sweep count an allocation as already swept.
+    fn owns_value_besides(&self, id: &PixAddressId, note_ids: &[String]) -> Result<bool, CurvyStateError> {
+        let _ = (id, note_ids);
+        Ok(true)
+    }
+
+    /// Settles a landed sweep of `id`, whose spent notes are `spent_note_ids`, and returns whether
+    /// the allocation is empty: it owns no other note with value, committed or not.
+    ///
+    /// Everything the store has for an empty allocation is removed: its notes, its scan secret
+    /// and its replay floors. An override must do that atomically with the check. For any other
+    /// allocation nothing is removed: its spent notes tell a retry what has landed.
+    ///
+    /// The default is not atomic and sees committed notes only.
+    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
+        let mut removed = spent_note_ids.to_vec();
+        for note in self.committed_notes(id)? {
+            let note_id = committed_note_id(&note);
+            if spent_note_ids.contains(&note_id) {
+                continue;
+            }
+            if has_value(&note) {
+                return Ok(false);
+            }
+            removed.push(note_id);
+        }
+        self.remove_spent_notes(id, &removed)?;
+        // The notes are gone, so a failure here must not make the landed sweep fail; a leftover
+        // secret costs nothing but bytes.
+        if let Err(error) = self.remove_scan_secret(id) {
+            tracing::debug!(allocation = ?id, %error, "could not remove the swept allocation's scan secret");
+        }
         Ok(true)
     }
 
@@ -623,6 +656,32 @@ impl RedbCurvyDepositState {
         cursor_table
             .insert(kind.cursor_key(), encode_cursor(cursor)?)
             .map_err(state_db_error)?;
+        Ok(())
+    }
+
+    /// Removes the notes `note_ids` of `id` within `write`.
+    fn remove_notes_tx(
+        write: &redb::WriteTransaction,
+        id: &PixAddressId,
+        note_ids: &[String],
+    ) -> Result<(), CurvyStateError> {
+        let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+        let mut sessions = write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
+        for note_id in note_ids {
+            notes.remove(owned_note_key(id, note_id)?).map_err(state_db_error)?;
+            sessions.remove(note_id_key(note_id)?).map_err(state_db_error)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the scan secret and the replay floors of `id` within `write`.
+    fn remove_scan_secret_tx(write: &redb::WriteTransaction, id: &PixAddressId) -> Result<(), CurvyStateError> {
+        let mut table = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+        table.remove(id_bytes(id)).map_err(state_db_error)?;
+        let mut floors = write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
+        for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
+            floors.remove(replay_floor_key(id, kind)).map_err(state_db_error)?;
+        }
         Ok(())
     }
 
@@ -799,30 +858,55 @@ impl CurvyDepositState for RedbCurvyDepositState {
         Ok(notes)
     }
 
-    fn has_uncommitted_value(&self, id: &PixAddressId) -> Result<bool, CurvyStateError> {
+    fn owns_value_besides(&self, id: &PixAddressId, note_ids: &[String]) -> Result<bool, CurvyStateError> {
+        let except = note_ids
+            .iter()
+            .map(|note_id| owned_note_key(id, note_id))
+            .collect::<Result<Vec<_>, _>>()?;
         let read = self.db.begin_read().map_err(state_db_error)?;
         let table = read.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         let (start, end) = session_note_range(id);
         for entry in table.range(start..=end).map_err(state_db_error)? {
-            let (_, value) = entry.map_err(state_db_error)?;
-            let stored = decode_owned_note(&value.value())?;
-            if stored.leaf_index.is_none() && !stored.detected.deposit.amount.is_zero() {
+            let (key, value) = entry.map_err(state_db_error)?;
+            if except.contains(&key.value()) {
+                continue;
+            }
+            if !decode_owned_note(&value.value())?.detected.deposit.amount.is_zero() {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
+        let spent = spent_note_ids
+            .iter()
+            .map(|note_id| owned_note_key(id, note_id))
+            .collect::<Result<Vec<_>, _>>()?;
         let write = self.db.begin_write().map_err(state_db_error)?;
+        let mut owned = Vec::new();
         {
-            let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
-            let mut sessions = write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
-            for note_id in note_ids {
-                notes.remove(owned_note_key(id, note_id)?).map_err(state_db_error)?;
-                sessions.remove(note_id_key(note_id)?).map_err(state_db_error)?;
+            let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
+            let (start, end) = session_note_range(id);
+            for entry in notes.range(start..=end).map_err(state_db_error)? {
+                let (key, value) = entry.map_err(state_db_error)?;
+                let key = key.value();
+                if !spent.contains(&key) && !decode_owned_note(&value.value())?.detected.deposit.amount.is_zero() {
+                    // Dropping `write` aborts it.
+                    return Ok(false);
+                }
+                owned.push(format!("0x{}", const_hex::encode(&key[PixAddressId::SIZE..])));
             }
         }
+        Self::remove_notes_tx(&write, id, &owned)?;
+        Self::remove_scan_secret_tx(&write, id)?;
+        write.commit().map_err(state_db_error)?;
+        Ok(true)
+    }
+
+    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        Self::remove_notes_tx(&write, id, note_ids)?;
         write.commit().map_err(state_db_error)
     }
 
@@ -888,17 +972,7 @@ impl CurvyDepositState for RedbCurvyDepositState {
 
     fn remove_scan_secret(&self, id: &PixAddressId) -> Result<(), CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
-        {
-            let mut table = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
-            table.remove(id_bytes(id)).map_err(state_db_error)?;
-            let mut floors = write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
-            floors
-                .remove(replay_floor_key(id, CurvyEventKind::Pending))
-                .map_err(state_db_error)?;
-            floors
-                .remove(replay_floor_key(id, CurvyEventKind::Committed))
-                .map_err(state_db_error)?;
-        }
+        Self::remove_scan_secret_tx(&write, id)?;
         write.commit().map_err(state_db_error)
     }
 

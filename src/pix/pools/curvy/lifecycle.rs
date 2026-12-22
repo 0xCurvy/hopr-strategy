@@ -35,7 +35,10 @@
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -312,6 +315,10 @@ pub struct CurvyLifecycleTracker<S> {
     waiters: parking_lot::Mutex<HashMap<PixAddressId, WatchedAllocation>>,
     pub(super) replay: parking_lot::Mutex<Option<ReplayFrom>>,
     late_committed: parking_lot::Mutex<Option<Option<CurvyEventCursor>>>,
+    /// The number of the last pass started; passes are numbered from one.
+    started_pass: AtomicU64,
+    /// The number of the last pass that finished with no replay left over.
+    finished_pass: tokio::sync::watch::Sender<u64>,
 }
 
 impl<S> CurvyLifecycleTracker<S>
@@ -340,6 +347,8 @@ where
             waiters: Default::default(),
             replay: Default::default(),
             late_committed: Default::default(),
+            started_pass: AtomicU64::new(0),
+            finished_pass: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -416,6 +425,23 @@ where
             self.restore_failed_replay(Some(request));
         }
         Ok(receiver)
+    }
+
+    /// Waits until a pass that starts after this call has scanned everything the index holds,
+    /// the replays requested by [`watch`](Self::watch) before this call included.
+    ///
+    /// Every note of an allocation watched for the whole wait is in the store then, except one
+    /// that arrived or committed during that pass. A pass stops early once nobody watches, so an allocation
+    /// whose waiter resolved meanwhile may be covered in part only. Needs the watcher to run, and
+    /// does not end while its passes fail.
+    pub(super) async fn scanned(&self) {
+        let started = self.started_pass.load(Ordering::SeqCst);
+        // Cannot fail: the sender is a field of `self`.
+        let _ = self
+            .finished_pass
+            .subscribe()
+            .wait_for(|finished| *finished > started)
+            .await;
     }
 
     pub(super) fn watched_allocations(&self) -> Vec<(PixAddressId, BjjPublicKey, CurvyScanSecret)> {
@@ -973,9 +999,16 @@ where
     I: CurvyIndexSource,
     S: CurvyDepositState,
 {
+    // Numbered before the replay request is taken, as `scanned` relies on.
+    let pass = tracker.started_pass.fetch_add(1, Ordering::SeqCst) + 1;
     let replay = tracker.take_replay();
     match catch_up_pass(client, tracker, replay.as_ref()).await {
-        Ok(replay_kept) => Ok(replay_kept),
+        Ok(replay_kept) => {
+            if !replay_kept {
+                tracker.finished_pass.send_replace(pass);
+            }
+            Ok(replay_kept)
+        }
         Err(error) => {
             tracker.restore_failed_replay(replay);
             Err(error)
