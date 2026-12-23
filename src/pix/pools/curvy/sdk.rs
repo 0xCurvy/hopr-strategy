@@ -706,7 +706,7 @@ pub enum RsSdkCurvyAdapterError {
     },
     /// A failure raised before this call submitted anything, such as a fee lookup the relayer
     /// could not answer, so it proves the call moved no funds.
-    #[error("Curvy allocation failed before anything was submitted: {source}")]
+    #[error("Curvy operation failed before anything was submitted: {source}")]
     BeforeSubmission {
         source: anyhow::Error,
         out_of_funding: bool,

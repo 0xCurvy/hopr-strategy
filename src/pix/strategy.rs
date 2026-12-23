@@ -113,7 +113,7 @@ lazy_static::lazy_static! {
     pub(crate) static ref METRIC_PIX_LAST_SWEEP: hopr_api::types::telemetry::SimpleGauge =
         hopr_api::types::telemetry::SimpleGauge::new(
             "hopr_strategy_pix_last_sweep_hopr",
-            "wxHOPR moved by the most recent SSA sweep, in base units",
+            "wxHOPR moved by the most recent sweep, which can cover several SSAs, in base units",
         ).unwrap();
 }
 
@@ -2658,7 +2658,7 @@ async fn flush_withdrawal_batch<D, K>(
                         }
                     }
                 }
-                // Only the items that actually moved funds are counted; the rest keep their
+                // Only the items the pool reports as swept are counted; the rest keep their
                 // persisted key for a later retry. `attempted` is reported separately from
                 // `count` so keys dropped above are visible rather than looking like failures.
                 tracing::info!(count, attempted, swept, "batch withdrawal flushed");

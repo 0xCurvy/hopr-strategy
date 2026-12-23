@@ -47,9 +47,7 @@ use hopr_api::{
 };
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::{
-    CommittedCurvyNote, DetectedCurvyNote, OwnedCurvyDeposit, committed_note_id, detect::parse_curvy_note_id, has_value,
-};
+use super::{CommittedCurvyNote, DetectedCurvyNote, OwnedCurvyDeposit, detect::parse_curvy_note_id, sdk::unix_now};
 use crate::pix::store::{
     private_db::open_private_database,
     sealed::{PasswordSlots, SEALED_32_SIZE, Sealer, UnlockError},
@@ -75,9 +73,15 @@ pub(super) const LEGACY_SCAN_SECRETS_TABLE: TableDefinition<[u8; PixAddressId::S
 const REPLAY_FLOOR_KEY_SIZE: usize = PixAddressId::SIZE + 1;
 const REPLAY_FLOORS_TABLE: TableDefinition<[u8; REPLAY_FLOOR_KEY_SIZE], Vec<u8>> =
     TableDefinition::new("curvy_pix_replay_floors");
-/// What each allocation's deposit is worth, big-endian. See [`CurvyDepositState::expected_amount`].
-const EXPECTED_AMOUNTS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], [u8; 32]> =
-    TableDefinition::new("curvy_pix_expected_amounts");
+/// The owned notes whose withdrawal has landed. See [`CurvyDepositState::mark_spent`].
+const SPENT_NOTES_TABLE: TableDefinition<[u8; OWNED_NOTE_KEY_SIZE], ()> = TableDefinition::new("curvy_pix_spent_notes");
+/// What each allocation's deposit has to be worth: an encoded [`ExpectedDeposit`].
+const EXPECTED_DEPOSITS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], [u8; EXPECTED_DEPOSIT_SIZE]> =
+    TableDefinition::new("curvy_pix_expected_deposits");
+const EXPECTED_DEPOSIT_SIZE: usize = 40;
+/// How long after its last announcement a deposit is waited for. A deposit still short of the
+/// announced amount then counts as complete, so an underpaid allocation can be settled.
+pub const DEPOSIT_COMPLETION_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
 /// floor sits this far before the pending cursor, and a cursor whose block was reorganised away is
 /// rescanned from this far before it, so that a reorganisation cannot place an event just before
@@ -329,13 +333,53 @@ fn owned_note_key(id: &PixAddressId, note_id: &str) -> Result<[u8; OWNED_NOTE_KE
     Ok(key)
 }
 
-fn decode_amount(encoded: &[u8; 32]) -> HoprBalance {
-    HoprBalance::from(U256::from_be_bytes(encoded))
+/// What an allocation's deposit has to be worth, and since when it is waited for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExpectedDeposit {
+    /// The highest amount announced.
+    total: U256,
+    /// When it was last announced, in Unix seconds.
+    announced_at: u64,
 }
 
-/// `amount` less `paid`, and zero once more than that is paid.
-fn less(amount: HoprBalance, paid: HoprBalance) -> HoprBalance {
-    HoprBalance::from(amount.amount().saturating_sub(paid.amount()))
+impl ExpectedDeposit {
+    fn encode(&self) -> [u8; EXPECTED_DEPOSIT_SIZE] {
+        let mut encoded = [0_u8; EXPECTED_DEPOSIT_SIZE];
+        encoded[..32].copy_from_slice(&self.total.to_be_bytes());
+        encoded[32..].copy_from_slice(&self.announced_at.to_be_bytes());
+        encoded
+    }
+
+    fn decode(encoded: &[u8; EXPECTED_DEPOSIT_SIZE]) -> Self {
+        let mut announced_at = [0_u8; 8];
+        announced_at.copy_from_slice(&encoded[32..]);
+        Self {
+            total: U256::from_be_bytes(&encoded[..32]),
+            announced_at: u64::from_be_bytes(announced_at),
+        }
+    }
+
+    /// The amount still waited for at `now`, or `None` once [`DEPOSIT_COMPLETION_WINDOW`] has
+    /// passed. A deposit announced in the future, or read without a usable clock, is waited for:
+    /// giving up too early loses the rest of it, giving up late only repeats a sweep.
+    fn at(&self, now: Option<u64>) -> Option<HoprBalance> {
+        now.is_none_or(|now| now.saturating_sub(self.announced_at) < DEPOSIT_COMPLETION_WINDOW.as_secs())
+            .then(|| HoprBalance::from(self.total))
+    }
+}
+
+fn warn_settled(note_id: &str, note: &DetectedCurvyNote) {
+    tracing::warn!(
+        %note_id,
+        allocation = ?note.deposit.id,
+        amount = %note.deposit.amount,
+        "a Curvy PIX note arrived for an allocation that is already settled; it is not recorded"
+    );
+}
+
+/// The note id in an [`owned_note_key`], as `0x` and 64 hex digits.
+fn note_id_of(key: &[u8; OWNED_NOTE_KEY_SIZE]) -> String {
+    format!("0x{}", const_hex::encode(&key[PixAddressId::SIZE..]))
 }
 
 fn session_note_range(id: &PixAddressId) -> ([u8; OWNED_NOTE_KEY_SIZE], [u8; OWNED_NOTE_KEY_SIZE]) {
@@ -383,19 +427,18 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     ///
     /// A first insert writes `note` and advances the pending cursor to `cursor`, and returns
     /// `true`. A duplicate writes nothing and does not advance the cursor, and returns `false`.
-    /// The default checks the id against [`owned_note_ids`](Self::owned_note_ids) before calling
-    /// [`record_owned_candidate`](Self::record_owned_candidate); the Redb override checks and
-    /// inserts in one write transaction. This check-then-record is not atomic on its own; the
-    /// watcher is the only inserter, so the default is race-free inside the pool. A custom store
-    /// must override the default when something other than the pool's watcher can insert notes
-    /// concurrently.
+    ///
+    /// So does a note of an allocation without a [`scan_secret`](Self::scan_secret): the
+    /// allocation has been settled by [`settle_sweep`](Self::settle_sweep), and its key is gone.
+    /// The checks and the insert must be atomic, since a sweep can settle the allocation while the
+    /// watcher records a note for it.
     ///
     /// # Examples
     ///
     /// ```
     /// # use blokli_client::api::types::CurvyEventCursor;
     /// # use hopr_api::node::PixAddressId;
-    /// # use hopr_api::types::crypto::prelude::BjjPublicKey;
+    /// # use hopr_api::types::crypto::prelude::{BjjPublicKey, Bn254Keypair, CurvyScanSecret, PublicKey};
     /// # use hopr_api::types::primitive::prelude::{BytesRepresentable, HoprBalance};
     /// # use hopr_strategy::pix::pools::curvy::{
     /// #     CurvyDepositState, DetectedCurvyNote, OwnedCurvyDeposit, RedbCurvyDepositState,
@@ -421,6 +464,9 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     ///         view_tag: curvy_core::Fr::from(6u64),
     ///     },
     /// };
+    /// // The allocation's scan secret is stored before anyone can pay it.
+    /// let scan_secret = CurvyScanSecret::new(Bn254Keypair::from_secret_be(&secret)?, PublicKey::from_privkey(&secret)?);
+    /// state.store_scan_secret(&id, &scan_secret)?;
     /// let note_id = "0x0000000000000000000000000000000000000000000000000000000000000001";
     /// let cursor = CurvyEventCursor::new(1, 0, 0, 0);
     /// assert!(state.record_owned_candidate_if_new(note_id, note.clone(), &cursor)?);
@@ -432,19 +478,7 @@ pub trait CurvyDepositState: Send + Sync + 'static {
         note_id: &str,
         note: DetectedCurvyNote,
         cursor: &CurvyEventCursor,
-    ) -> Result<bool, CurvyStateError> {
-        let key = note_id_key(note_id)?;
-        let wanted = format!("0x{}", const_hex::encode(key));
-        if self
-            .owned_note_ids()?
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&wanted))
-        {
-            return Ok(false);
-        }
-        self.record_owned_candidate(note_id, note, cursor)?;
-        Ok(true)
-    }
+    ) -> Result<bool, CurvyStateError>;
 
     /// Marks a known note committed and advances the cursor atomically.
     fn record_completion(
@@ -466,73 +500,47 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// Whether the PIX allocation `id` owns a note with value, committed or not, other than
     /// `note_ids`.
     ///
-    /// An override must answer from one consistent view of the store, so that a note committing
-    /// meanwhile is always counted. The default answers `true`: a store that does not override it
-    /// never lets a sweep count an allocation as already swept.
-    fn owns_value_besides(&self, id: &PixAddressId, note_ids: &[String]) -> Result<bool, CurvyStateError> {
-        let _ = (id, note_ids);
-        Ok(true)
-    }
+    /// Must answer from one consistent view of the store, so that a note committing meanwhile is
+    /// always counted.
+    fn owns_value_besides(&self, id: &PixAddressId, note_ids: &[String]) -> Result<bool, CurvyStateError>;
 
-    /// Remembers that the deposit of `id` is worth `amount`, in place of any amount stored before.
+    /// Remembers that the deposit of `id` is announced to be worth at least `amount`.
     ///
-    /// The default stores nothing.
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<(), CurvyStateError> {
-        let _ = (id, amount);
-        Ok(())
-    }
+    /// Repeating it never lowers the amount stored before, and restarts
+    /// [`DEPOSIT_COMPLETION_WINDOW`].
+    ///
+    /// Returns `false` and stores nothing if the allocation has no
+    /// [`scan_secret`](Self::scan_secret), as after [`settle_sweep`](Self::settle_sweep). The
+    /// check and the write must be atomic.
+    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError>;
 
-    /// What the notes of `id` still in the store have to be worth before the allocation can count
-    /// as swept: the amount given to [`store_expected_amount`](Self::store_expected_amount), less
-    /// the notes taken by [`remove_spent_notes`](Self::remove_spent_notes). `None`, the default,
-    /// if no amount was stored.
-    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
-        let _ = id;
-        Ok(None)
-    }
+    /// What the notes of `id` have to be worth, spent ones included, before the allocation can
+    /// count as swept: the highest amount given to
+    /// [`store_expected_amount`](Self::store_expected_amount). `None` if no amount was stored or
+    /// [`DEPOSIT_COMPLETION_WINDOW`] has passed since.
+    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError>;
 
     /// Settles a landed sweep of `id`, whose spent notes are `spent_note_ids`, and returns whether
     /// the allocation is empty: it owns no other note with value, committed or not, and its spent
     /// notes are worth its [`expected_amount`](Self::expected_amount).
     ///
     /// Everything the store has for an empty allocation is removed: its notes, its scan secret,
-    /// its replay floors and its expected amount. An override must do that atomically with the
-    /// check. For any other allocation nothing is removed: its spent notes tell a retry what has
-    /// landed.
+    /// its replay floors and its expected amount. For any other allocation nothing is removed:
+    /// its spent notes tell a retry what has landed.
     ///
-    /// The default is not atomic and sees committed notes only.
-    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
-        let expected = self.expected_amount(id)?.unwrap_or_default();
-        let mut removed = spent_note_ids.to_vec();
-        let mut spent = HoprBalance::zero();
-        for note in self.committed_notes(id)? {
-            let note_id = committed_note_id(&note);
-            if spent_note_ids.contains(&note_id) {
-                spent += note.deposit.amount;
-                continue;
-            }
-            if has_value(&note) {
-                return Ok(false);
-            }
-            removed.push(note_id);
-        }
-        if spent < expected {
-            return Ok(false);
-        }
-        self.remove_spent_notes(id, &removed)?;
-        // The notes are gone, so a failure here must not make the landed sweep fail; a leftover
-        // secret costs nothing but bytes.
-        if let Err(error) = self.remove_scan_secret(id) {
-            tracing::debug!(allocation = ?id, %error, "could not remove the swept allocation's scan secret");
-        }
-        Ok(true)
-    }
+    /// The check and the removal must be atomic: the recovery key is deleted once this returns
+    /// `true`, so a note that is recorded in between is lost.
+    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError>;
 
-    /// Removes notes after their nullifiers have been accepted by the SDK submission flow.
+    /// Remembers that a withdrawal of the notes `note_ids` of `id` has landed.
     ///
-    /// A store that keeps an [`expected_amount`](Self::expected_amount) lowers it by what the
-    /// removed notes are worth.
-    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError>;
+    /// They stay in the store until [`settle_sweep`](Self::settle_sweep) removes them, but are not
+    /// withdrawn again, even before the index reports them as spent.
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError>;
+
+    /// The ids (`0x`-prefixed 32-byte hex) of the notes of `id` marked by
+    /// [`mark_spent`](Self::mark_spent).
+    fn marked_spent(&self, id: &PixAddressId) -> Result<Vec<String>, CurvyStateError>;
 
     /// The ids (`0x`-prefixed 32-byte hex) of every note this store believes it owns.
     fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError>;
@@ -629,6 +637,34 @@ impl RedbCurvyDepositState {
         Self::with_database(db, Sealer::random())
     }
 
+    /// Removes the notes `note_ids` of `id`, as if they had never been found.
+    #[cfg(test)]
+    pub(super) fn forget_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        Self::remove_notes_tx(&write, id, note_ids)?;
+        write.commit().map_err(state_db_error)
+    }
+
+    /// Moves every announcement `by` into the past.
+    #[cfg(test)]
+    pub(super) fn backdate_expected_deposits(&self, by: std::time::Duration) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let mut deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+            let mut moved = Vec::new();
+            for entry in deposits.iter().map_err(state_db_error)? {
+                let (key, value) = entry.map_err(state_db_error)?;
+                let mut expected = ExpectedDeposit::decode(&value.value());
+                expected.announced_at = expected.announced_at.saturating_sub(by.as_secs());
+                moved.push((key.value(), expected.encode()));
+            }
+            for (key, value) in moved {
+                deposits.insert(key, value).map_err(state_db_error)?;
+            }
+        }
+        write.commit().map_err(state_db_error)
+    }
+
     fn with_database(db: redb::Database, sealer: Sealer) -> Result<Self, CurvyStateError> {
         let write = db.begin_write().map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
@@ -636,7 +672,8 @@ impl RedbCurvyDepositState {
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
-        write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)?;
         Ok(Self {
             db: Arc::new(db),
@@ -709,8 +746,10 @@ impl RedbCurvyDepositState {
     ) -> Result<(), CurvyStateError> {
         let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         let mut sessions = write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
+        let mut spent = write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         for note_id in note_ids {
             notes.remove(owned_note_key(id, note_id)?).map_err(state_db_error)?;
+            spent.remove(owned_note_key(id, note_id)?).map_err(state_db_error)?;
             sessions.remove(note_id_key(note_id)?).map_err(state_db_error)?;
         }
         Ok(())
@@ -724,7 +763,7 @@ impl RedbCurvyDepositState {
         for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
             floors.remove(replay_floor_key(id, kind)).map_err(state_db_error)?;
         }
-        let mut expected = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        let mut expected = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
         expected.remove(id_bytes(id)).map_err(state_db_error)?;
         Ok(())
     }
@@ -743,8 +782,15 @@ impl RedbCurvyDepositState {
         let inserted = {
             let mut notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
             let inserted = notes.get(owned_note_key).map_err(state_db_error)?.is_none();
-            if only_if_new && !inserted {
-                return Ok(false);
+            if only_if_new {
+                if !inserted {
+                    return Ok(false);
+                }
+                let secrets = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+                if secrets.get(id_bytes(&id)).map_err(state_db_error)?.is_none() {
+                    warn_settled(note_id, &note);
+                    return Ok(false);
+                }
             }
             if inserted {
                 notes
@@ -931,12 +977,13 @@ impl CurvyDepositState for RedbCurvyDepositState {
         let mut owned = Vec::new();
         {
             let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
-            let expected = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
-            let mut missing = expected
+            let deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+            let expected = deposits
                 .get(id_bytes(id))
                 .map_err(state_db_error)?
-                .map(|value| decode_amount(&value.value()))
+                .and_then(|value| ExpectedDeposit::decode(&value.value()).at(unix_now()))
                 .unwrap_or_default();
+            let mut total = HoprBalance::zero();
             let (start, end) = session_note_range(id);
             for entry in notes.range(start..=end).map_err(state_db_error)? {
                 let (key, value) = entry.map_err(state_db_error)?;
@@ -946,10 +993,10 @@ impl CurvyDepositState for RedbCurvyDepositState {
                     // Dropping `write` aborts it.
                     return Ok(false);
                 }
-                missing = less(missing, amount);
-                owned.push(format!("0x{}", const_hex::encode(&key[PixAddressId::SIZE..])));
+                total += amount;
+                owned.push(note_id_of(&key));
             }
-            if !missing.is_zero() {
+            if total < expected {
                 return Ok(false);
             }
         }
@@ -959,48 +1006,60 @@ impl CurvyDepositState for RedbCurvyDepositState {
         Ok(true)
     }
 
-    fn remove_spent_notes(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
         {
-            let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
-            let mut table = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
-            let expected = table
-                .get(id_bytes(id))
-                .map_err(state_db_error)?
-                .map(|value| decode_amount(&value.value()));
-            if let Some(mut expected) = expected {
-                for note_id in note_ids {
-                    if let Some(note) = notes.get(owned_note_key(id, note_id)?).map_err(state_db_error)? {
-                        expected = less(expected, decode_owned_note(&note.value())?.detected.deposit.amount);
-                    }
-                }
-                table
-                    .insert(id_bytes(id), expected.amount().to_be_bytes())
-                    .map_err(state_db_error)?;
+            let mut spent = write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
+            for note_id in note_ids {
+                spent.insert(owned_note_key(id, note_id)?, ()).map_err(state_db_error)?;
             }
         }
-        Self::remove_notes_tx(&write, id, note_ids)?;
         write.commit().map_err(state_db_error)
     }
 
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<(), CurvyStateError> {
+    fn marked_spent(&self, id: &PixAddressId) -> Result<Vec<String>, CurvyStateError> {
+        let read = self.db.begin_read().map_err(state_db_error)?;
+        let spent = read.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
+        let (start, end) = session_note_range(id);
+        spent
+            .range(start..=end)
+            .map_err(state_db_error)?
+            .map(|entry| entry.map(|(key, _)| note_id_of(&key.value())).map_err(state_db_error))
+            .collect()
+    }
+
+    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
         {
-            let mut table = write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
-            table
-                .insert(id_bytes(id), amount.amount().to_be_bytes())
+            let secrets = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+            if secrets.get(id_bytes(id)).map_err(state_db_error)?.is_none() {
+                return Ok(false);
+            }
+            let mut deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+            let stored = deposits
+                .get(id_bytes(id))
+                .map_err(state_db_error)?
+                .map(|value| ExpectedDeposit::decode(&value.value()))
+                .unwrap_or_default();
+            let expected = ExpectedDeposit {
+                total: stored.total.max(amount.amount()),
+                announced_at: unix_now().unwrap_or_default().max(stored.announced_at),
+            };
+            deposits
+                .insert(id_bytes(id), expected.encode())
                 .map_err(state_db_error)?;
         }
-        write.commit().map_err(state_db_error)
+        write.commit().map_err(state_db_error)?;
+        Ok(true)
     }
 
     fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
         let read = self.db.begin_read().map_err(state_db_error)?;
-        let table = read.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
-        Ok(table
+        let deposits = read.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        Ok(deposits
             .get(id_bytes(id))
             .map_err(state_db_error)?
-            .map(|value| decode_amount(&value.value())))
+            .and_then(|value| ExpectedDeposit::decode(&value.value()).at(unix_now())))
     }
 
     fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError> {
@@ -1090,13 +1149,42 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.delete_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.delete_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.delete_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
-        write.delete_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        write.delete_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.delete_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(NOTE_SESSIONS_TABLE).map_err(state_db_error)?;
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
-        write.open_table(EXPECTED_AMOUNTS_TABLE).map_err(state_db_error)?;
+        write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)
+    }
+}
+
+#[cfg(test)]
+mod expected_deposit_tests {
+    use super::*;
+
+    #[test]
+    fn a_deposit_is_waited_for_only_near_its_announcement() {
+        let expected = ExpectedDeposit {
+            total: U256::from(7_u8),
+            announced_at: 10_000_000,
+        };
+        assert_eq!(ExpectedDeposit::decode(&expected.encode()), expected);
+        let seven = Some(HoprBalance::from(U256::from(7_u8)));
+        let window = DEPOSIT_COMPLETION_WINDOW.as_secs();
+        for (now, waited_for) in [
+            (Some(10_000_000), seven),
+            (Some(10_000_000 + window - 1), seven),
+            (Some(10_000_000 + window), None),
+            // The clock is behind now, or was ahead when the deposit was announced.
+            (Some(10_000_000 - window), seven),
+            // The clock is not usable now.
+            (None, seven),
+        ] {
+            assert_eq!(expected.at(now), waited_for, "at {now:?}");
+        }
     }
 }
