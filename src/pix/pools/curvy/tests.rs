@@ -1569,8 +1569,13 @@ impl CurvyDepositState for FloorlessState {
         self.0.marked_spent(id)
     }
 
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError> {
-        self.0.store_expected_amount(id, amount)
+    fn store_expected_amount(
+        &self,
+        id: &PixAddressId,
+        address: &BjjPublicKey,
+        amount: HoprBalance,
+    ) -> Result<bool, CurvyStateError> {
+        self.0.store_expected_amount(id, address, amount)
     }
 
     fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
@@ -1747,8 +1752,13 @@ impl CurvyDepositState for RacySecretState {
         self.0.marked_spent(id)
     }
 
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError> {
-        self.0.store_expected_amount(id, amount)
+    fn store_expected_amount(
+        &self,
+        id: &PixAddressId,
+        address: &BjjPublicKey,
+        amount: HoprBalance,
+    ) -> Result<bool, CurvyStateError> {
+        self.0.store_expected_amount(id, address, amount)
     }
 
     fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
@@ -3290,10 +3300,11 @@ async fn a_half_paid_allocation_does_not_hold_up_the_rest_of_its_batch() -> anyh
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(2)).await?;
     let pool = &harness.pool;
     let keys = committed_allocations(pool.state(), 3)?;
-    for (id, _) in &keys {
-        pool.state().store_expected_amount(id, ten())?;
+    for (id, owner) in &keys {
+        pool.state().store_expected_amount(id, owner.public(), ten())?;
     }
-    pool.state().store_expected_amount(&keys[0].0, twenty())?;
+    pool.state()
+        .store_expected_amount(&keys[0].0, keys[0].1.public(), twenty())?;
 
     let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
 
@@ -3514,15 +3525,33 @@ async fn announcing_a_deposit_again_keeps_the_amount_it_is_expected_to_reach() -
     let id = pix_id(1);
     let owner = BjjKeypair::random();
     pool.generate_deposit_data(&id).await?;
-    let _first = pool.notify_deposit(id, *owner.public(), twenty())?;
+    // Serde accepts these bytes, which are no point on the curve.
+    let invalid: BjjPublicKey = serde_json::from_value(serde_json::json!(vec![255u8; 32]))?;
+    assert!(pool.notify_deposit(id, invalid, twenty()).is_err());
+    assert_eq!(pool.state().expected_amount(&id)?, None, "nothing is stored for it");
+    let first = pool.notify_deposit(id, *owner.public(), twenty())?;
 
-    let _smaller = pool.notify_deposit(id, *owner.public(), ten())?;
+    let smaller = pool.notify_deposit(id, *owner.public(), ten())?;
     assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
 
     let thirty = HoprBalance::from(U256::from(30_u8));
     let conflicting = pool.notify_deposit(id, *BjjKeypair::random().public(), thirty);
     assert!(conflicting.is_err(), "another address is refused");
     assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
+
+    // Nobody waits any more, and what is committed already covers the conflicting amount.
+    drop((first, smaller));
+    record_committed_note(pool.state(), id, &owner, 10, 1)?;
+    for amount in [ten(), thirty] {
+        let conflicting = pool.notify_deposit(id, *BjjKeypair::random().public(), amount);
+        assert!(conflicting.is_err(), "{amount}: another address is still refused");
+    }
+    assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
+
+    // Repeating what is known does not extend the wait either.
+    pool.state().backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
+    let _repeated = pool.notify_deposit(id, *owner.public(), twenty())?;
+    assert_eq!(pool.state().expected_amount(&id)?, None);
     Ok(())
 }
 
@@ -3590,8 +3619,10 @@ async fn a_batch_member_that_cannot_be_watched_does_not_fail_the_others() -> any
     let pool = &harness.pool;
     let (keys, _) = paid_allocations(&harness, 2).await?;
     // Somebody waits for the first allocation at another address.
-    let _conflicting = pool.notify_deposit(keys[0].0, *BjjKeypair::random().public(), twenty())?;
-    pool.state().backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
+    let scan_secret = pool.state().scan_secret(&keys[0].0)?.expect("a scan secret");
+    let _conflicting = pool
+        .tracker
+        .watch(keys[0].0, *BjjKeypair::random().public(), scan_secret, twenty())?;
 
     let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
 
@@ -3617,7 +3648,7 @@ fn an_allocation_is_settled_once_its_expected_amount_is_spent() -> anyhow::Resul
     let state = RedbCurvyDepositState::open(&path, "password")?;
     assert_eq!(state.expected_amount(&id)?, None);
     state.store_scan_secret(&id, &scan_secret("01", "02")?)?;
-    state.store_expected_amount(&id, HoprBalance::from(U256::from(30_u8)))?;
+    state.store_expected_amount(&id, owner.public(), HoprBalance::from(U256::from(30_u8)))?;
     let first = record_committed_note(&state, id, &owner, 10, 1)?;
     drop(state);
 
@@ -3638,24 +3669,26 @@ fn an_allocation_is_settled_once_its_expected_amount_is_spent() -> anyhow::Resul
     assert_eq!(state.expected_amount(&id)?, None);
     assert!(state.scan_secret(&id)?.is_none());
     assert!(
-        !state.store_expected_amount(&id, ten())?,
+        !state.store_expected_amount(&id, owner.public(), ten())?,
         "a settled allocation expects nothing"
     );
     assert_eq!(state.expected_amount(&id)?, None);
 
     state.store_scan_secret(&id, &scan_secret("01", "02")?)?;
-    assert!(state.store_expected_amount(&id, ten())?);
+    assert!(state.store_expected_amount(&id, owner.public(), ten())?);
     let minute = Duration::from_secs(60);
     state.backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW - minute)?;
     assert_eq!(state.expected_amount(&id)?, Some(ten()));
     state.backdate_expected_deposits(minute)?;
     assert_eq!(state.expected_amount(&id)?, None);
-    state.store_expected_amount(&id, ten())?;
+    state.store_expected_amount(&id, owner.public(), ten())?;
     assert_eq!(
         state.expected_amount(&id)?,
-        Some(ten()),
-        "a new announcement is waited for"
+        None,
+        "repeating the amount does not extend the wait"
     );
+    state.store_expected_amount(&id, owner.public(), twenty())?;
+    assert_eq!(state.expected_amount(&id)?, Some(twenty()), "a higher one starts anew");
     state.wipe_chain_state()?;
     assert_eq!(state.expected_amount(&id)?, None);
     Ok(())

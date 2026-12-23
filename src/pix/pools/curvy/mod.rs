@@ -2600,7 +2600,8 @@ where
     ///
     /// `min_amount` is also the least [`withdraw_deposit`](DepositPool::withdraw_deposit) takes
     /// the deposit to be worth, in however many notes it comes, for
-    /// [`DEPOSIT_COMPLETION_WINDOW`] from this call.
+    /// [`DEPOSIT_COMPLETION_WINDOW`] from the first call with that amount. A call for another `dst`
+    /// than the first one fails.
     fn notify_deposit(
         &self,
         id: PixAddressId,
@@ -2613,21 +2614,26 @@ where
             .scan_secret(&id)
             .map_err(CurvyDepositPoolError::from)?
             .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
-        let receiver = self
-            .tracker
-            .watch(id, dst, scan_secret, min_amount)
+        // Nothing may be stored for an address nobody can be paid at: the valid one would be refused.
+        detect::bjj_point(&dst)
+            .map_err(|error| CurvyStateError::Corrupt(format!("invalid deposit address: {error}")))
             .map_err(CurvyDepositPoolError::from)?;
-        // Only once the watch has accepted `dst`, and durable before this returns: a sweep must
-        // not count the allocation as empty while part of the deposit is still to come.
+        // Durable before the deposit is waited for: a sweep must not count the allocation as empty
+        // while part of the deposit is still to come. This also refuses another address than the
+        // one announced before, whether or not somebody still waits for that.
         if !self
             .tracker
             .state
-            .store_expected_amount(&id, min_amount)
+            .store_expected_amount(&id, &dst, min_amount)
             .map_err(CurvyDepositPoolError::from)?
         {
             // Settled since its secret was read.
             return Err(CurvyDepositPoolError::MissingScanSecret(id).into());
         }
+        let receiver = self
+            .tracker
+            .watch(id, dst, scan_secret, min_amount)
+            .map_err(CurvyDepositPoolError::from)?;
         let timeout = self.cfg.max_deposit_tracking_time;
         self.ensure_watcher();
         Ok(Box::pin(async move {

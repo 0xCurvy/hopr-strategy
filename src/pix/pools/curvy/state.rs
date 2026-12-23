@@ -77,9 +77,9 @@ const REPLAY_FLOORS_TABLE: TableDefinition<[u8; REPLAY_FLOOR_KEY_SIZE], Vec<u8>>
 const SPENT_NOTES_TABLE: TableDefinition<[u8; OWNED_NOTE_KEY_SIZE], ()> = TableDefinition::new("curvy_pix_spent_notes");
 /// What each allocation's deposit has to be worth: an encoded [`ExpectedDeposit`].
 const EXPECTED_DEPOSITS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], [u8; EXPECTED_DEPOSIT_SIZE]> =
-    TableDefinition::new("curvy_pix_expected_deposits");
-const EXPECTED_DEPOSIT_SIZE: usize = 40;
-/// How long after its last announcement a deposit is waited for. A deposit still short of the
+    TableDefinition::new("curvy_pix_announced_deposits");
+const EXPECTED_DEPOSIT_SIZE: usize = 72;
+/// How long a deposit is waited for, counted from when its amount was first announced. A deposit still short of the
 /// announced amount then counts as complete, so an underpaid allocation can be settled.
 pub const DEPOSIT_COMPLETION_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
@@ -117,6 +117,8 @@ pub enum CurvyStateError {
     Corrupt(String),
     #[error("the configured password does not match the Curvy PIX state database")]
     WrongPassword,
+    #[error("the system clock is set before 1970")]
+    UnusableClock,
 }
 
 fn state_db_error(error: impl std::fmt::Display) -> CurvyStateError {
@@ -334,27 +336,33 @@ fn owned_note_key(id: &PixAddressId, note_id: &str) -> Result<[u8; OWNED_NOTE_KE
 }
 
 /// What an allocation's deposit has to be worth, and since when it is waited for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExpectedDeposit {
+    /// The deposit address it was announced for.
+    address: [u8; 32],
     /// The highest amount announced.
     total: U256,
-    /// When it was last announced, in Unix seconds.
+    /// When that amount was first announced, in Unix seconds.
     announced_at: u64,
 }
 
 impl ExpectedDeposit {
     fn encode(&self) -> [u8; EXPECTED_DEPOSIT_SIZE] {
         let mut encoded = [0_u8; EXPECTED_DEPOSIT_SIZE];
-        encoded[..32].copy_from_slice(&self.total.to_be_bytes());
-        encoded[32..].copy_from_slice(&self.announced_at.to_be_bytes());
+        encoded[..32].copy_from_slice(&self.address);
+        encoded[32..64].copy_from_slice(&self.total.to_be_bytes());
+        encoded[64..].copy_from_slice(&self.announced_at.to_be_bytes());
         encoded
     }
 
     fn decode(encoded: &[u8; EXPECTED_DEPOSIT_SIZE]) -> Self {
+        let mut address = [0_u8; 32];
+        address.copy_from_slice(&encoded[..32]);
         let mut announced_at = [0_u8; 8];
-        announced_at.copy_from_slice(&encoded[32..]);
+        announced_at.copy_from_slice(&encoded[64..]);
         Self {
-            total: U256::from_be_bytes(&encoded[..32]),
+            address,
+            total: U256::from_be_bytes(&encoded[32..64]),
             announced_at: u64::from_be_bytes(announced_at),
         }
     }
@@ -465,7 +473,10 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     ///     },
     /// };
     /// // The allocation's scan secret is stored before anyone can pay it.
-    /// let scan_secret = CurvyScanSecret::new(Bn254Keypair::from_secret_be(&secret)?, PublicKey::from_privkey(&secret)?);
+    /// let scan_secret = CurvyScanSecret::new(
+    ///     Bn254Keypair::from_secret_be(&secret)?,
+    ///     PublicKey::from_privkey(&secret)?,
+    /// );
     /// state.store_scan_secret(&id, &scan_secret)?;
     /// let note_id = "0x0000000000000000000000000000000000000000000000000000000000000001";
     /// let cursor = CurvyEventCursor::new(1, 0, 0, 0);
@@ -504,15 +515,21 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// always counted.
     fn owns_value_besides(&self, id: &PixAddressId, note_ids: &[String]) -> Result<bool, CurvyStateError>;
 
-    /// Remembers that the deposit of `id` is announced to be worth at least `amount`.
+    /// Remembers that the deposit of `id` to `address` is announced to be worth at least `amount`.
     ///
-    /// Repeating it never lowers the amount stored before, and restarts
-    /// [`DEPOSIT_COMPLETION_WINDOW`].
+    /// Only an amount above the one stored before changes anything: it replaces that amount and
+    /// restarts [`DEPOSIT_COMPLETION_WINDOW`]. Another address than the one stored before is an
+    /// error.
     ///
     /// Returns `false` and stores nothing if the allocation has no
     /// [`scan_secret`](Self::scan_secret), as after [`settle_sweep`](Self::settle_sweep). The
-    /// check and the write must be atomic.
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError>;
+    /// checks and the write must be atomic.
+    fn store_expected_amount(
+        &self,
+        id: &PixAddressId,
+        address: &BjjPublicKey,
+        amount: HoprBalance,
+    ) -> Result<bool, CurvyStateError>;
 
     /// What the notes of `id` have to be worth, spent ones included, before the allocation can
     /// count as swept: the highest amount given to
@@ -1028,7 +1045,14 @@ impl CurvyDepositState for RedbCurvyDepositState {
             .collect()
     }
 
-    fn store_expected_amount(&self, id: &PixAddressId, amount: HoprBalance) -> Result<bool, CurvyStateError> {
+    fn store_expected_amount(
+        &self,
+        id: &PixAddressId,
+        address: &BjjPublicKey,
+        amount: HoprBalance,
+    ) -> Result<bool, CurvyStateError> {
+        let mut address_bytes = [0_u8; 32];
+        address_bytes.copy_from_slice(address.as_ref());
         let write = self.db.begin_write().map_err(state_db_error)?;
         {
             let secrets = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
@@ -1039,11 +1063,21 @@ impl CurvyDepositState for RedbCurvyDepositState {
             let stored = deposits
                 .get(id_bytes(id))
                 .map_err(state_db_error)?
-                .map(|value| ExpectedDeposit::decode(&value.value()))
-                .unwrap_or_default();
+                .map(|value| ExpectedDeposit::decode(&value.value()));
+            if let Some(stored) = stored {
+                if stored.address != address_bytes {
+                    return Err(CurvyStateError::Corrupt(
+                        "PIX allocation ID was announced with two different addresses".to_owned(),
+                    ));
+                }
+                if amount.amount() <= stored.total {
+                    return Ok(true);
+                }
+            }
             let expected = ExpectedDeposit {
-                total: stored.total.max(amount.amount()),
-                announced_at: unix_now().unwrap_or_default().max(stored.announced_at),
+                address: address_bytes,
+                total: amount.amount(),
+                announced_at: unix_now().ok_or(CurvyStateError::UnusableClock)?,
             };
             deposits
                 .insert(id_bytes(id), expected.encode())
@@ -1169,6 +1203,7 @@ mod expected_deposit_tests {
     #[test]
     fn a_deposit_is_waited_for_only_near_its_announcement() {
         let expected = ExpectedDeposit {
+            address: [3; 32],
             total: U256::from(7_u8),
             announced_at: 10_000_000,
         };
