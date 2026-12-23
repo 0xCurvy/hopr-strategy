@@ -1810,20 +1810,23 @@ fn a_store_without_replay_floors_replays_from_genesis() -> anyhow::Result<()> {
 fn deposit_data_round_trips_through_the_wire_form() -> anyhow::Result<()> {
     let id = pix_id(1);
     let secret = scan_secret("07", "08")?;
-    let data = CurvyDepositData::new(id, secret.public());
+    let pool = PixPoolId::new(7);
+    let data = CurvyDepositData::new(pool, id, secret.public());
 
     let wire: PixDepositData = data.clone().try_into()?;
+    assert_eq!(wire.pool, pool, "the payload names the pool that generated it");
     assert_eq!(wire.id, id);
     assert_eq!(wire.data.len(), 65);
 
     let back = CurvyDepositData::try_from(wire)?;
     assert_eq!(back, data);
+    assert_eq!(back.pool(), pool);
     assert_eq!(back.scan_key(), &secret.public());
 
     // Not a scan identity: refused at the boundary, before any pool logic runs.
     let garbage = PixDepositData::new(PixPoolId::ORIGINAL, id, vec![7u8; 65]);
     assert!(CurvyDepositData::try_from(garbage).is_err());
-    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Box::<[u8]>::default());
+    let empty = PixDepositData::new(PixPoolId::ORIGINAL, id, Vec::new());
     assert!(CurvyDepositData::try_from(empty).is_err());
     Ok(())
 }
@@ -4258,6 +4261,94 @@ async fn mismatched_deposit_data_is_refused_before_anything_moves() -> anyhow::R
     Ok(())
 }
 
+/// A payload another pool generated is refused before anything moves, alone or in a batch, and
+/// gives its spend budget back.
+#[tokio::test]
+async fn deposit_data_of_another_pool_is_refused_before_anything_moves() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let id = pix_id(1);
+    let own = pool.generate_deposit_data(&id).await?;
+    assert_eq!(own.pool(), pool.pool_id(), "a pool's payload names its own id");
+    let foreign = CurvyDepositData::new(PixPoolId::new(7), id, *own.scan_key());
+
+    let error = pool
+        .deposit_funds_to(&id, BjjKeypair::random().public(), ten(), foreign.clone())
+        .await
+        .expect_err("a single deposit with another pool's payload must be refused");
+    assert!(error.moved_no_funds(), "{error}");
+
+    let outcomes = pool
+        .deposit_funds_to_multiple(&[(id, *BjjKeypair::random().public(), ten(), foreign)])
+        .await?;
+    let error = outcomes[0].as_ref().expect_err("the batch item must be refused");
+    assert!(error.moved_no_funds(), "{error}");
+
+    assert!(harness.adapter.funded.lock().is_empty());
+    assert!(harness.adapter.allocations.lock().is_empty());
+    Ok(())
+}
+
+/// Two Curvy pools of one node must not share a state file, and the original pool keeps its name.
+#[test]
+fn the_default_state_file_is_per_pool() {
+    let node = Address::from([0x11u8; 20]);
+    assert_eq!(
+        super::default_state_path(&node, PixPoolId::ORIGINAL),
+        std::path::PathBuf::from(format!("curvy-pix-{node}.redb"))
+    );
+    assert_eq!(
+        super::default_state_path(&node, PixPoolId::new(7)),
+        std::path::PathBuf::from(format!("curvy-pix-{node}-pool-7.redb"))
+    );
+}
+
+/// A pool reads the override named for it first, and the shared one only when it has none.
+#[test]
+fn a_pools_own_override_wins_over_the_shared_one() -> anyhow::Result<()> {
+    let env = |name: &str| {
+        match name {
+            "HOPRD_CURVY_SUBMISSION" => Some("operator"),
+            "HOPRD_CURVY_RELAYER_URL" => Some("https://shared.example/"),
+            "HOPRD_CURVY_RELAYER_URL_POOL_7" => Some("https://seventh.example/"),
+            "HOPRD_CURVY_TOKEN_POOL_7" => Some("5"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    };
+    let mut original = CurvyDepositPoolConfig::default();
+    super::apply_env_overrides(&mut original, env)?;
+    let mut seventh = CurvyDepositPoolConfig {
+        pool_id: PixPoolId::new(7),
+        ..Default::default()
+    };
+    super::apply_env_overrides(&mut seventh, env)?;
+
+    assert_eq!(original.submission, super::CurvySubmission::Operator);
+    assert_eq!(
+        seventh.submission,
+        super::CurvySubmission::Operator,
+        "no variable of its own"
+    );
+    assert_eq!(
+        original.relayer_url.as_ref().map(|url| url.as_str()),
+        Some("https://shared.example/")
+    );
+    assert_eq!(
+        seventh.relayer_url.as_ref().map(|url| url.as_str()),
+        Some("https://seventh.example/")
+    );
+    assert_eq!(original.token, None, "another pool's variable is not read");
+    assert_eq!(seventh.token, Some(5));
+
+    let error = super::apply_env_overrides(&mut seventh, |name| {
+        (name == "HOPRD_CURVY_TOKEN_POOL_7").then(|| "not a number".to_owned())
+    })
+    .expect_err("an unreadable override must be refused");
+    assert!(error.to_string().contains("HOPRD_CURVY_TOKEN_POOL_7"), "{error}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_batch_is_one_allocation_call() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
@@ -4329,6 +4420,57 @@ async fn a_cancelled_batch_reports_every_item_fund_free() -> anyhow::Result<()> 
     for outcome in outcomes {
         let error = outcome.unwrap_err();
         assert!(error.moved_no_funds(), "{error}");
+    }
+    Ok(())
+}
+
+/// The journal keys its records by id, so an id more than once in a batch gets the whole failure,
+/// whether the journal lists it as settled or as unsubmitted, while the other items keep their own
+/// outcome.
+#[tokio::test]
+async fn a_repeated_id_in_a_failed_batch_keeps_the_whole_failure() -> anyhow::Result<()> {
+    let (repeated, single) = (pix_id(1), pix_id(2));
+    for repeated_settled in [true, false] {
+        let (settled, unsubmitted) = if repeated_settled {
+            (vec![repeated], vec![single])
+        } else {
+            (vec![single], vec![repeated])
+        };
+        let adapter = RecordingAdapter::consistent();
+        adapter
+            .allocate_failures
+            .lock()
+            .push_back(RsSdkCurvyAdapterError::WithProgress {
+                error: Box::new(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned())),
+                settled,
+                unsubmitted,
+            });
+        let harness = harness(adapter, Duration::from_secs(5)).await?;
+        let pool = &harness.pool;
+        let data = pool.generate_deposit_data(&repeated).await?;
+        let deposits = vec![
+            (repeated, *BjjKeypair::random().public(), ten(), data.clone()),
+            (repeated, *BjjKeypair::random().public(), ten(), data),
+            (
+                single,
+                *BjjKeypair::random().public(),
+                ten(),
+                pool.generate_deposit_data(&single).await?,
+            ),
+        ];
+
+        let outcomes = pool.deposit_funds_to_multiple(&deposits).await?;
+        assert_eq!(outcomes.len(), 3);
+        for outcome in &outcomes[..2] {
+            let error = outcome.as_ref().unwrap_err();
+            assert!(!error.moved_no_funds(), "repeated settled={repeated_settled}: {error}");
+        }
+        if repeated_settled {
+            let error = outcomes[2].as_ref().unwrap_err();
+            assert!(error.moved_no_funds(), "{error}");
+        } else {
+            assert!(matches!(outcomes[2], Ok((id, ())) if id == single));
+        }
     }
     Ok(())
 }
@@ -4577,6 +4719,58 @@ async fn pool_transfer_from_the_funding_allocates() -> anyhow::Result<()> {
         &[(dst_id, dst, *data.scan_key(), ten())]
     );
     assert_eq!(harness.adapter.funded.lock().len(), 1);
+    Ok(())
+}
+
+/// A transfer is a batch of one: when its allocation fails behind progress, the journal places the deposit, and any
+/// other failure comes back as it is, typed.
+#[tokio::test]
+async fn a_single_deposit_follows_the_progress_of_its_failed_allocation() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    pool.fund(HoprBalance::new_base(30)).await?;
+    let dst_id = pix_id(2);
+    let dst = *BjjKeypair::random().public();
+    let data = pool.generate_deposit_data(&dst_id).await?;
+    let transfer = || pool.pool_transfer(PoolTransferSource::Funding, &dst_id, dst, data.clone(), Some(ten()));
+    let progress = |settled: Vec<PixAddressId>, unsubmitted: Vec<PixAddressId>| RsSdkCurvyAdapterError::WithProgress {
+        error: Box::new(RsSdkCurvyAdapterError::NoFunding { required: 10 }),
+        settled,
+        unsubmitted,
+    };
+
+    // Settled by an earlier run: paid.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![dst_id], vec![]));
+    transfer().await?;
+
+    // Not carried by any aggregation: fund-free, with the failure's meaning.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(progress(vec![], vec![dst_id]));
+    let error = transfer().await.unwrap_err();
+    assert!(error.moved_no_funds(), "{error}");
+    assert!(super::is_out_of_funding(&error), "{error}");
+
+    // Any other failure is not rebuilt.
+    harness
+        .adapter
+        .allocate_failures
+        .lock()
+        .push_back(RsSdkCurvyAdapterError::InvalidValue("typed".to_owned()));
+    let error = transfer().await.unwrap_err();
+    assert!(
+        matches!(
+            super::adapter_error(&error),
+            Some(RsSdkCurvyAdapterError::InvalidValue(text)) if text == "typed"
+        ),
+        "{error:?}"
+    );
     Ok(())
 }
 
