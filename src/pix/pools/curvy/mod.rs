@@ -148,7 +148,10 @@ pub use sdk::{
     RsSdkCurvyAdapterConfig, RsSdkCurvyAdapterError, ShieldFailure, ShieldResend,
 };
 use serde_with::{DisplayFromStr, serde_as};
-pub use state::{CurvyDepositState, CurvyEventKind, CurvyStateError, DEPOSIT_COMPLETION_WINDOW, RedbCurvyDepositState};
+pub use state::{
+    CurvyDepositState, CurvyEventKind, CurvyStateError, DEPOSIT_COMPLETION_WINDOW, ExpectedAmount,
+    RedbCurvyDepositState,
+};
 pub use token::VaultToken;
 use validator::Validate;
 use zeroize::Zeroizing;
@@ -1732,7 +1735,7 @@ where
         let marked = self.tracker.state.marked_spent(id)?;
         let mut stored = StoredNotes {
             secret: Self::bjj_secret(key)?,
-            expected: self.tracker.state.expected_amount(id)?.unwrap_or_default(),
+            expected: self.tracker.state.expected_amount(id)?,
             unspent: Vec::new(),
             spent: Vec::new(),
         };
@@ -1771,6 +1774,26 @@ where
 
     fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyDepositPoolError> {
         self.retry_cleanup(|state| state.settle_sweep(id, spent_note_ids))
+    }
+
+    /// Whether the allocation `id` owns nothing besides its spent notes `spent_note_ids` and is
+    /// unsettled only because its deposit was never announced. There is nothing to wait for then,
+    /// and its key is kept in case another note arrives.
+    fn is_swept_but_unannounced(
+        &self,
+        id: &PixAddressId,
+        spent_note_ids: &[String],
+    ) -> Result<bool, CurvyDepositPoolError> {
+        let state = &self.tracker.state;
+        let unannounced =
+            state.expected_amount(id)? == ExpectedAmount::Unknown && !state.owns_value_besides(id, spent_note_ids)?;
+        if unannounced {
+            tracing::warn!(
+                allocation = ?id,
+                "swept an allocation whose deposit was never announced; its key is kept in case another note arrives"
+            );
+        }
+        Ok(unannounced)
     }
 
     /// Runs `attempt` until it stops failing on lag: the SDK proves a sweep against the tree it
@@ -1949,13 +1972,16 @@ where
                     }
                     return Ok(());
                 }
+                if self.is_swept_but_unannounced(id, &stored.spent_ids())? {
+                    return Err(StrategyError::CriteriaNotSatisfied);
+                }
                 // A note arrived since the store was read: wait until it is committed.
             }
             if timed_out {
                 if withdrawn {
                     tracing::warn!(
                         allocation = ?id,
-                        expected = %stored.expected,
+                        expected = %stored.expected.announced(),
                         "the swept allocation owns another note or was not paid in full; its key is kept for the next sweep"
                     );
                 } else {
@@ -1965,7 +1991,11 @@ where
             }
             // The store is read once more after a timeout.
             let beyond = stored.committed() + HoprBalance::from(U256::one());
-            let minimum = if full { beyond.max(stored.expected) } else { beyond };
+            let minimum = if full {
+                beyond.max(stored.expected.announced())
+            } else {
+                beyond
+            };
             timed_out = !self.await_commitment(id, *key.public(), minimum, deadline).await?;
         }
     }
@@ -1978,7 +2008,8 @@ where
     /// have been submitted, the group fails together.
     ///
     /// An allocation that owns another note with value once the proof has landed, or that was not
-    /// paid in full, gets no outcome here: it is added to `alone`, for the caller to sweep.
+    /// paid in full, gets no outcome here: it is added to `alone`, for the caller to sweep. One
+    /// whose deposit was never announced fails with [`StrategyError::CriteriaNotSatisfied`].
     async fn withdraw_owner_group<'k>(
         &self,
         group: Vec<(PixAddressId, &'k BjjKeypair, StoredNotes)>,
@@ -2077,7 +2108,11 @@ where
         for (id, key, spent_note_ids) in unsettled {
             match self.settle_sweep(id, &spent_note_ids) {
                 Ok(true) => outcomes.push(Ok((*id, ()))),
-                Ok(false) => alone.push((*id, *key)),
+                Ok(false) => match self.is_swept_but_unannounced(id, &spent_note_ids) {
+                    Ok(true) => outcomes.push(Err(StrategyError::CriteriaNotSatisfied)),
+                    Ok(false) => alone.push((*id, *key)),
+                    Err(error) => outcomes.push(Err(error.into())),
+                },
                 Err(error) => outcomes.push(Err(error.into())),
             }
         }
@@ -2308,8 +2343,8 @@ type HistoryWatch = futures::channel::oneshot::Receiver<HoprBalance>;
 /// whose outcome was lost, and count towards the expected deposit.
 struct StoredNotes {
     secret: ScalarSigningKey,
-    /// See [`CurvyDepositState::expected_amount`]; zero if nothing more is waited for.
-    expected: HoprBalance,
+    /// See [`CurvyDepositState::expected_amount`].
+    expected: ExpectedAmount,
     unspent: Vec<CommittedCurvyNote>,
     spent: Vec<CommittedCurvyNote>,
 }
@@ -2327,9 +2362,10 @@ impl StoredNotes {
             .fold(HoprBalance::zero(), |total, note| total + note.deposit.amount)
     }
 
-    /// Whether the notes make up the whole expected deposit.
+    /// Whether the notes make up the announced deposit. Also true if none was announced: there is
+    /// no amount to wait for then.
     fn is_complete(&self) -> bool {
-        self.committed() >= self.expected
+        self.committed() >= self.expected.announced()
     }
 
     /// Whether there are spent notes with value, all of them spendable by `owner`.
@@ -2614,26 +2650,15 @@ where
             .scan_secret(&id)
             .map_err(CurvyDepositPoolError::from)?
             .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
-        // Nothing may be stored for an address nobody can be paid at: the valid one would be refused.
-        detect::bjj_point(&dst)
-            .map_err(|error| CurvyStateError::Corrupt(format!("invalid deposit address: {error}")))
-            .map_err(CurvyDepositPoolError::from)?;
-        // Durable before the deposit is waited for: a sweep must not count the allocation as empty
-        // while part of the deposit is still to come. This also refuses another address than the
-        // one announced before, whether or not somebody still waits for that.
-        if !self
-            .tracker
-            .state
-            .store_expected_amount(&id, &dst, min_amount)
-            .map_err(CurvyDepositPoolError::from)?
-        {
-            // Settled since its secret was read.
-            return Err(CurvyDepositPoolError::MissingScanSecret(id).into());
-        }
+        // The expected amount is durable before the deposit is waited for: a sweep must not count
+        // the allocation as empty while part of the deposit is still to come. This also refuses
+        // another address than the one announced before, whether or not somebody still waits.
         let receiver = self
             .tracker
-            .watch(id, dst, scan_secret, min_amount)
-            .map_err(CurvyDepositPoolError::from)?;
+            .announce(id, dst, scan_secret, min_amount)
+            .map_err(CurvyDepositPoolError::from)?
+            // Settled since its secret was read.
+            .ok_or(CurvyDepositPoolError::MissingScanSecret(id))?;
         let timeout = self.cfg.max_deposit_tracking_time;
         self.ensure_watcher();
         Ok(Box::pin(async move {
@@ -2654,6 +2679,10 @@ where
     /// [`notify_deposit`](DepositPool::notify_deposit): the rest may still come. Such a sweep
     /// first waits for the rest, up to [`CurvyDepositPoolConfig::max_deposit_tracking_time`].
     /// Once [`DEPOSIT_COMPLETION_WINDOW`] has passed, what there is counts as the whole deposit.
+    ///
+    /// A full sweep of an allocation whose deposit was never announced, such as one of an earlier
+    /// version, withdraws what there is and fails with [`StrategyError::CriteriaNotSatisfied`]
+    /// until that time has passed since this version first opened its store.
     ///
     /// `Ok` for a full sweep covers every note the index shows after the last withdrawal. A payment
     /// on top of the deposit that the index shows only later cannot be swept, since the key is gone

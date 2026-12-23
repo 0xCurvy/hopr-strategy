@@ -42,8 +42,8 @@ use hopr_api::{
 use super::{
     CommittedCurvyNote, CurvyDepositData, CurvyDepositPool, CurvyDepositPoolConfig, CurvyDepositState, CurvyEventKind,
     CurvyIndexSource, CurvyNoteSource, CurvyOwnersWithdrawalOutcome, CurvySdkAdapter, CurvyShielding, CurvyStateError,
-    CurvySubmission, CurvyWithdrawalOutcome, DEPOSIT_COMPLETION_WINDOW, DetectedCurvyNote, OwnedCurvyDeposit,
-    RedbCurvyDepositState, RsCoreCurvyNoteDetector,
+    CurvySubmission, CurvyWithdrawalOutcome, DEPOSIT_COMPLETION_WINDOW, DetectedCurvyNote, ExpectedAmount,
+    OwnedCurvyDeposit, RedbCurvyDepositState, RsCoreCurvyNoteDetector,
     detect::{bjj_point, public_key_from_dec, scan_public_key_dec, shared_secret_from_scan_match},
     lifecycle::{CurvyLifecycleError, CurvyLifecycleTracker, ReplayFrom},
     sdk::{RsSdkCurvyAdapterError, ShieldResend},
@@ -316,6 +316,8 @@ fn redb_state_recovers_complete_notes_for_withdrawal_after_restart() -> anyhow::
 
     {
         let state = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
+        state.store_scan_secret(&id, &fixture.scan_secret)?;
+        assert!(state.store_expected_amount(&id, &address, amount)?);
         state.record_owned_candidate(&fixture.note_id, detected, &candidate_cursor)?;
         assert_eq!(state.cursor(CurvyEventKind::Pending)?, Some(candidate_cursor));
         assert_eq!(state.committed_amount(&id)?, HoprBalance::zero());
@@ -896,6 +898,7 @@ fn assert_insert_edge<S: CurvyDepositState>(state: &S) -> anyhow::Result<()> {
         .detect_owned_note(&fixture.note, &watched)?
         .expect("fixture is owned");
     state.record_completion(&fixture.note_id, 1, &cursor)?;
+    assert!(state.store_expected_amount(&fixture.id, &fixture.address, ten())?);
     assert!(state.settle_sweep(&fixture.id, &[fixture.note_id])?);
     let late_id = format!("0x{:064x}", 77);
     assert!(!state.record_owned_candidate_if_new(&late_id, late, &later)?);
@@ -1578,7 +1581,7 @@ impl CurvyDepositState for FloorlessState {
         self.0.store_expected_amount(id, address, amount)
     }
 
-    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
+    fn expected_amount(&self, id: &PixAddressId) -> Result<ExpectedAmount, CurvyStateError> {
         self.0.expected_amount(id)
     }
 
@@ -1761,7 +1764,7 @@ impl CurvyDepositState for RacySecretState {
         self.0.store_expected_amount(id, address, amount)
     }
 
-    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
+    fn expected_amount(&self, id: &PixAddressId) -> Result<ExpectedAmount, CurvyStateError> {
         self.0.expected_amount(id)
     }
 
@@ -2736,7 +2739,8 @@ fn record_committed_note(
     Ok(note_id)
 }
 
-/// Records an owned note of `amount` for `id` that has not committed yet, and returns its id.
+/// Records an owned note of `amount` for `id` that has not committed yet, and returns its id. The
+/// deposit counts as announced, with no amount to wait for unless one was given before.
 fn record_owned_note(
     state: &impl CurvyDepositState,
     id: PixAddressId,
@@ -2748,6 +2752,9 @@ fn record_owned_note(
         state.store_scan_secret(&id, &scan_secret("01", "02")?)?;
     }
     let address = *owner.public();
+    if state.expected_amount(&id)? == ExpectedAmount::Unknown {
+        state.store_expected_amount(&id, &address, HoprBalance::zero())?;
+    }
     let note = KnownOwner::new(
         bjj_point(&address).map_err(anyhow::Error::msg)?,
         Bn254Fr::from_fr(curvy_core::Fr::from(secret)),
@@ -3252,7 +3259,7 @@ async fn a_deposit_paid_in_two_notes_is_swept_in_one_withdrawal() -> anyhow::Res
         );
         assert!(harness.adapter.owner_withdrawals.lock().is_empty());
         assert!(pool.state().owned_note_ids()?.is_empty());
-        assert_eq!(pool.state().expected_amount(&id)?, None);
+        assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::Unknown);
     }
     Ok(())
 }
@@ -3358,7 +3365,7 @@ async fn a_note_beyond_the_deposit_that_arrives_during_the_proof_is_withdrawn() 
         let (keys, scan_key) = paid_allocations(&harness, 2).await?;
         if !expected {
             pool.state().backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
-            assert_eq!(pool.state().expected_amount(&keys[0].0)?, None);
+            assert_eq!(pool.state().expected_amount(&keys[0].0)?, ExpectedAmount::Elapsed);
         }
         // Nobody watches the allocation while the proof runs, so only the index has this note.
         let (index, address) = (Arc::clone(&harness.index), *keys[0].1.public());
@@ -3521,6 +3528,139 @@ async fn an_underpaid_allocation_is_settled_once_the_rest_is_no_longer_expected(
     Ok(())
 }
 
+/// An allocation as an earlier version left it: paid with one note, which the store holds, and
+/// without a word on what its deposit is worth.
+async fn unannounced_allocation(harness: &Harness) -> anyhow::Result<(PixAddressId, BjjKeypair, CurvyScanPublicKey)> {
+    let pool = &harness.pool;
+    let id = pix_id(1);
+    let owner = BjjKeypair::random();
+    let scan_key = *pool.generate_deposit_data(&id).await?.scan_key();
+    index_note(&harness.index, &scan_key, owner.public(), "11", 5)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let found = pool.await_commitment(&id, *owner.public(), ten(), deadline).await?;
+    assert!(found, "the note is in the store");
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::Unknown);
+    Ok((id, owner, scan_key))
+}
+
+#[tokio::test]
+async fn an_allocation_that_was_never_announced_keeps_its_key_for_a_second_note() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(30)).await?;
+        let pool = &harness.pool;
+        let (id, owner, scan_key) = unannounced_allocation(&harness).await?;
+        let address = *owner.public();
+        let keys = [(id, owner)];
+        let withdrawn = || harness.adapter.withdrawals.lock().len() + harness.adapter.owner_withdrawals.lock().len();
+
+        let started = tokio::time::Instant::now();
+        let first = sweep_first(pool, &keys, batch).await;
+        assert!(
+            matches!(first, Err(StrategyError::CriteriaNotSatisfied)),
+            "batch {batch}: the recovery key is kept: {first:?}"
+        );
+        assert_eq!(withdrawn(), 1, "batch {batch}: what arrived is withdrawn");
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "there is no amount to wait for"
+        );
+        assert!(pool.state().scan_secret(&id)?.is_some());
+
+        // The second note arrives after the sweep has given up.
+        index_note(&harness.index, &scan_key, &address, "12", 7)?;
+        let second = sweep_first(pool, &keys, batch).await;
+        assert!(
+            matches!(second, Err(StrategyError::CriteriaNotSatisfied)),
+            "batch {batch}: {second:?}"
+        );
+        assert_eq!(withdrawn(), 2, "batch {batch}: the second note is withdrawn too");
+
+        pool.state().backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
+        let settled = sweep_first(pool, &keys, batch).await;
+        assert!(settled.is_ok(), "batch {batch}: {settled:?}");
+        assert_eq!(withdrawn(), 2, "batch {batch}: nothing is withdrawn twice");
+        assert!(pool.state().scan_secret(&id)?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_announcement_during_the_sweep_is_waited_for() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(10)).await?;
+    let pool = &harness.pool;
+    let (id, owner, scan_key) = unannounced_allocation(&harness).await?;
+    let address = *owner.public();
+    let (index, tracker) = (Arc::clone(&harness.index), Arc::clone(&pool.tracker));
+    // The amount becomes known while the first note is withdrawn; the rest arrives after that.
+    *harness.adapter.on_withdraw.lock() = Some(Box::new(move || {
+        assert!(
+            tracker
+                .state
+                .store_expected_amount(&id, &address, twenty())
+                .expect("the store works")
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            index_note(&index, &scan_key, &address, "12", 7).expect("the index serves the note");
+        });
+    }));
+
+    let result = sweep_first(pool, &[(id, owner)], false).await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(harness.adapter.withdrawals.lock().len(), 2);
+    assert!(pool.state().scan_secret(&id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_store_without_announcements_waits_for_its_allocations_from_its_first_open() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("curvy-pix.redb");
+    let id = pix_id(1);
+    let owner = BjjKeypair::random();
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    let spent = [record_committed_note(&state, id, &owner, 10, 1)?];
+    state.forget_announcements()?;
+    drop(state);
+
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
+    assert!(!state.settle_sweep(&id, &spent)?, "another note may be missing");
+    state.backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
+    drop(state);
+
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    assert_eq!(
+        state.expected_amount(&id)?,
+        ExpectedAmount::Elapsed,
+        "a later open does not start the wait again"
+    );
+    assert!(state.settle_sweep(&id, &spent)?);
+    assert!(state.scan_secret(&id)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_announcement_does_not_bind_the_allocation() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let id = pix_id(1);
+    let (owner, other) = (BjjKeypair::random(), BjjKeypair::random());
+    pool.generate_deposit_data(&id).await?;
+    let scan_secret = pool.state().scan_secret(&id)?.expect("a scan secret");
+    let waiting = pool.tracker.watch(id, *owner.public(), scan_secret, ten())?;
+
+    assert!(pool.notify_deposit(id, *other.public(), twenty()).is_err());
+
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::Unknown);
+    let accepted = pool.notify_deposit(id, *owner.public(), twenty());
+    assert!(accepted.is_ok(), "the right address is still accepted");
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::AtLeast(twenty()));
+    drop(waiting);
+    Ok(())
+}
+
 #[tokio::test]
 async fn announcing_a_deposit_again_keeps_the_amount_it_is_expected_to_reach() -> anyhow::Result<()> {
     let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
@@ -3531,16 +3671,20 @@ async fn announcing_a_deposit_again_keeps_the_amount_it_is_expected_to_reach() -
     // Serde accepts these bytes, which are no point on the curve.
     let invalid: BjjPublicKey = serde_json::from_value(serde_json::json!(vec![255u8; 32]))?;
     assert!(pool.notify_deposit(id, invalid, twenty()).is_err());
-    assert_eq!(pool.state().expected_amount(&id)?, None, "nothing is stored for it");
+    assert_eq!(
+        pool.state().expected_amount(&id)?,
+        ExpectedAmount::Unknown,
+        "nothing is stored for it"
+    );
     let first = pool.notify_deposit(id, *owner.public(), twenty())?;
 
     let smaller = pool.notify_deposit(id, *owner.public(), ten())?;
-    assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::AtLeast(twenty()));
 
     let thirty = HoprBalance::from(U256::from(30_u8));
     let conflicting = pool.notify_deposit(id, *BjjKeypair::random().public(), thirty);
     assert!(conflicting.is_err(), "another address is refused");
-    assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::AtLeast(twenty()));
 
     // Nobody waits any more, and what is committed already covers the conflicting amount.
     drop((first, smaller));
@@ -3549,12 +3693,12 @@ async fn announcing_a_deposit_again_keeps_the_amount_it_is_expected_to_reach() -
         let conflicting = pool.notify_deposit(id, *BjjKeypair::random().public(), amount);
         assert!(conflicting.is_err(), "{amount}: another address is still refused");
     }
-    assert_eq!(pool.state().expected_amount(&id)?, Some(twenty()));
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::AtLeast(twenty()));
 
     // Repeating what is known does not extend the wait either.
     pool.state().backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
     let _repeated = pool.notify_deposit(id, *owner.public(), twenty())?;
-    assert_eq!(pool.state().expected_amount(&id)?, None);
+    assert_eq!(pool.state().expected_amount(&id)?, ExpectedAmount::Elapsed);
     Ok(())
 }
 
@@ -3649,7 +3793,7 @@ fn an_allocation_is_settled_once_its_expected_amount_is_spent() -> anyhow::Resul
     let id = pix_id(1);
     let owner = BjjKeypair::random();
     let state = RedbCurvyDepositState::open(&path, "password")?;
-    assert_eq!(state.expected_amount(&id)?, None);
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
     state.store_scan_secret(&id, &scan_secret("01", "02")?)?;
     state.store_expected_amount(&id, owner.public(), HoprBalance::from(U256::from(30_u8)))?;
     let first = record_committed_note(&state, id, &owner, 10, 1)?;
@@ -3669,31 +3813,35 @@ fn an_allocation_is_settled_once_its_expected_amount_is_spent() -> anyhow::Resul
         "more than expected is enough"
     );
     assert!(state.marked_spent(&id)?.is_empty());
-    assert_eq!(state.expected_amount(&id)?, None);
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
     assert!(state.scan_secret(&id)?.is_none());
     assert!(
         !state.store_expected_amount(&id, owner.public(), ten())?,
         "a settled allocation expects nothing"
     );
-    assert_eq!(state.expected_amount(&id)?, None);
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
 
     state.store_scan_secret(&id, &scan_secret("01", "02")?)?;
     assert!(state.store_expected_amount(&id, owner.public(), ten())?);
     let minute = Duration::from_secs(60);
     state.backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW - minute)?;
-    assert_eq!(state.expected_amount(&id)?, Some(ten()));
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::AtLeast(ten()));
     state.backdate_expected_deposits(minute)?;
-    assert_eq!(state.expected_amount(&id)?, None);
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Elapsed);
     state.store_expected_amount(&id, owner.public(), ten())?;
     assert_eq!(
         state.expected_amount(&id)?,
-        None,
+        ExpectedAmount::Elapsed,
         "repeating the amount does not extend the wait"
     );
     state.store_expected_amount(&id, owner.public(), twenty())?;
-    assert_eq!(state.expected_amount(&id)?, Some(twenty()), "a higher one starts anew");
+    assert_eq!(
+        state.expected_amount(&id)?,
+        ExpectedAmount::AtLeast(twenty()),
+        "a higher one starts anew"
+    );
     state.wipe_chain_state()?;
-    assert_eq!(state.expected_amount(&id)?, None);
+    assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
     Ok(())
 }
 

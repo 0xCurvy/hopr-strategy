@@ -79,8 +79,13 @@ const SPENT_NOTES_TABLE: TableDefinition<[u8; OWNED_NOTE_KEY_SIZE], ()> = TableD
 const EXPECTED_DEPOSITS_TABLE: TableDefinition<[u8; PixAddressId::SIZE], [u8; EXPECTED_DEPOSIT_SIZE]> =
     TableDefinition::new("curvy_pix_announced_deposits");
 const EXPECTED_DEPOSIT_SIZE: usize = 72;
-/// How long a deposit is waited for, counted from when its amount was first announced. A deposit still short of the
-/// announced amount then counts as complete, so an underpaid allocation can be settled.
+/// Since when, in Unix seconds, each allocation with a scan secret and no announced amount is
+/// waited for.
+const UNANNOUNCED_TABLE: TableDefinition<[u8; PixAddressId::SIZE], u64> =
+    TableDefinition::new("curvy_pix_unannounced_since");
+/// How long a deposit is waited for, counted from when its amount was first announced, or from when
+/// the store first knew of an allocation whose amount never was. What arrived until then counts as
+/// the whole deposit, so an underpaid allocation can be settled.
 pub const DEPOSIT_COMPLETION_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// How many blocks [`unanchored_before`] moves a position back: a new allocation's pending replay
 /// floor sits this far before the pending cursor, and a cursor whose block was reorganised away is
@@ -367,12 +372,43 @@ impl ExpectedDeposit {
         }
     }
 
-    /// The amount still waited for at `now`, or `None` once [`DEPOSIT_COMPLETION_WINDOW`] has
-    /// passed. A deposit announced in the future, or read without a usable clock, is waited for:
-    /// giving up too early loses the rest of it, giving up late only repeats a sweep.
-    fn at(&self, now: Option<u64>) -> Option<HoprBalance> {
-        now.is_none_or(|now| now.saturating_sub(self.announced_at) < DEPOSIT_COMPLETION_WINDOW.as_secs())
-            .then(|| HoprBalance::from(self.total))
+    /// What is expected of the deposit at `now`.
+    fn at(&self, now: Option<u64>) -> ExpectedAmount {
+        if is_waited_for(self.announced_at, now) {
+            ExpectedAmount::AtLeast(HoprBalance::from(self.total))
+        } else {
+            ExpectedAmount::Elapsed
+        }
+    }
+}
+
+/// Whether [`DEPOSIT_COMPLETION_WINDOW`], started at `since`, is still open at `now`. It is for a
+/// start in the future and without a usable clock: giving up too early loses the rest of a
+/// deposit, giving up late only repeats a sweep.
+fn is_waited_for(since: u64, now: Option<u64>) -> bool {
+    now.is_none_or(|now| now.saturating_sub(since) < DEPOSIT_COMPLETION_WINDOW.as_secs())
+}
+
+/// What the notes of an allocation have to be worth before it can count as swept. See
+/// [`CurvyDepositState::expected_amount`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedAmount {
+    /// No amount was announced, so notes may be missing without anyone knowing. The allocation
+    /// cannot count as swept yet.
+    Unknown,
+    /// The deposit was announced to be worth at least this much.
+    AtLeast(HoprBalance),
+    /// [`DEPOSIT_COMPLETION_WINDOW`] has passed: what arrived counts as the whole deposit.
+    Elapsed,
+}
+
+impl ExpectedAmount {
+    /// The announced amount still waited for; zero if there is none.
+    pub fn announced(&self) -> HoprBalance {
+        match self {
+            Self::AtLeast(amount) => *amount,
+            Self::Unknown | Self::Elapsed => HoprBalance::zero(),
+        }
     }
 }
 
@@ -533,13 +569,17 @@ pub trait CurvyDepositState: Send + Sync + 'static {
 
     /// What the notes of `id` have to be worth, spent ones included, before the allocation can
     /// count as swept: the highest amount given to
-    /// [`store_expected_amount`](Self::store_expected_amount). `None` if no amount was stored or
-    /// [`DEPOSIT_COMPLETION_WINDOW`] has passed since.
-    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError>;
+    /// [`store_expected_amount`](Self::store_expected_amount).
+    ///
+    /// [`ExpectedAmount::Unknown`] if no amount was stored, also for an allocation from before
+    /// amounts were stored. Either answer becomes [`ExpectedAmount::Elapsed`] once
+    /// [`DEPOSIT_COMPLETION_WINDOW`] has passed.
+    fn expected_amount(&self, id: &PixAddressId) -> Result<ExpectedAmount, CurvyStateError>;
 
     /// Settles a landed sweep of `id`, whose spent notes are `spent_note_ids`, and returns whether
     /// the allocation is empty: it owns no other note with value, committed or not, and its spent
-    /// notes are worth its [`expected_amount`](Self::expected_amount).
+    /// notes are worth its [`expected_amount`](Self::expected_amount), which must not be
+    /// [`ExpectedAmount::Unknown`].
     ///
     /// Everything the store has for an empty allocation is removed: its notes, its scan secret,
     /// its replay floors and its expected amount. For any other allocation nothing is removed:
@@ -552,7 +592,7 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// # use hopr_api::node::PixAddressId;
     /// # use hopr_api::types::crypto::prelude::{BjjPublicKey, Bn254Keypair, CurvyScanSecret, PublicKey};
     /// # use hopr_api::types::primitive::prelude::{BytesRepresentable, HoprBalance};
-    /// # use hopr_strategy::pix::pools::curvy::{CurvyDepositState, RedbCurvyDepositState};
+    /// # use hopr_strategy::pix::pools::curvy::{CurvyDepositState, ExpectedAmount, RedbCurvyDepositState};
     /// let dir = tempfile::tempdir()?;
     /// let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), "correct horse battery")?;
     /// let id = PixAddressId::try_from(&[7u8; PixAddressId::SIZE][..])?;
@@ -566,10 +606,16 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     /// state.store_scan_secret(&id, &scan_secret)?;
     ///
     /// // The deposit is announced, and a withdrawal of a note lands that the store does not hold.
+    /// assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
     /// assert!(state.store_expected_amount(&id, &address, HoprBalance::new_base(1))?);
+    /// assert_eq!(
+    ///     state.expected_amount(&id)?,
+    ///     ExpectedAmount::AtLeast(HoprBalance::new_base(1))
+    /// );
     /// let spent = ["0x0000000000000000000000000000000000000000000000000000000000000001".to_owned()];
     /// state.mark_spent(&id, &spent)?;
     /// assert_eq!(state.marked_spent(&id)?, spent);
+    /// assert!(!state.owns_value_besides(&id, &spent)?);
     ///
     /// // The notes in the store are not worth the deposit yet, so the allocation stays open.
     /// assert!(!state.settle_sweep(&id, &spent)?);
@@ -672,6 +718,7 @@ impl RedbCurvyDepositState {
         })?;
         let state = Self::with_database(db, sealer)?;
         state.seal_legacy_scan_secrets()?;
+        state.wait_for_unannounced_deposits()?;
         Ok(state)
     }
 
@@ -691,11 +738,35 @@ impl RedbCurvyDepositState {
         write.commit().map_err(state_db_error)
     }
 
-    /// Moves every announcement `by` into the past.
+    /// Leaves the store as a version that kept no announcements would have written it.
+    #[cfg(test)]
+    pub(super) fn forget_announcements(&self) -> Result<(), CurvyStateError> {
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        write.delete_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.delete_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+        write.commit().map_err(state_db_error)
+    }
+
+    /// Moves every announcement, and every wait for one, `by` into the past.
     #[cfg(test)]
     pub(super) fn backdate_expected_deposits(&self, by: std::time::Duration) -> Result<(), CurvyStateError> {
         let write = self.db.begin_write().map_err(state_db_error)?;
         {
+            let mut unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+            let since = unannounced
+                .iter()
+                .map_err(state_db_error)?
+                .map(|entry| {
+                    entry
+                        .map(|(key, since)| (key.value(), since.value()))
+                        .map_err(state_db_error)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (key, since) in since {
+                unannounced
+                    .insert(key, since.saturating_sub(by.as_secs()))
+                    .map_err(state_db_error)?;
+            }
             let mut deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
             let mut moved = Vec::new();
             for entry in deposits.iter().map_err(state_db_error)? {
@@ -719,11 +790,52 @@ impl RedbCurvyDepositState {
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
         write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)?;
         Ok(Self {
             db: Arc::new(db),
             sealer,
+        })
+    }
+
+    /// Starts [`DEPOSIT_COMPLETION_WINDOW`] for every allocation of a database that stored neither
+    /// amounts nor their time. Without a usable clock it starts at a later open.
+    fn wait_for_unannounced_deposits(&self) -> Result<(), CurvyStateError> {
+        let Some(now) = unix_now() else {
+            return Ok(());
+        };
+        let write = self.db.begin_write().map_err(state_db_error)?;
+        {
+            let secrets = write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
+            let deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+            let mut unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+            for entry in secrets.iter().map_err(state_db_error)? {
+                let key = entry.map_err(state_db_error)?.0.value();
+                if deposits.get(key).map_err(state_db_error)?.is_none()
+                    && unannounced.get(key).map_err(state_db_error)?.is_none()
+                {
+                    unannounced.insert(key, now).map_err(state_db_error)?;
+                }
+            }
+        }
+        write.commit().map_err(state_db_error)
+    }
+
+    /// See [`CurvyDepositState::expected_amount`].
+    fn expected_amount_in(
+        deposits: &impl ReadableTable<[u8; PixAddressId::SIZE], [u8; EXPECTED_DEPOSIT_SIZE]>,
+        unannounced: &impl ReadableTable<[u8; PixAddressId::SIZE], u64>,
+        id: &PixAddressId,
+    ) -> Result<ExpectedAmount, CurvyStateError> {
+        let now = unix_now();
+        if let Some(expected) = deposits.get(id_bytes(id)).map_err(state_db_error)? {
+            return Ok(ExpectedDeposit::decode(&expected.value()).at(now));
+        }
+        let since = unannounced.get(id_bytes(id)).map_err(state_db_error)?;
+        Ok(match since {
+            Some(since) if !is_waited_for(since.value(), now) => ExpectedAmount::Elapsed,
+            _ => ExpectedAmount::Unknown,
         })
     }
 
@@ -811,6 +923,8 @@ impl RedbCurvyDepositState {
         }
         let mut expected = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
         expected.remove(id_bytes(id)).map_err(state_db_error)?;
+        let mut unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+        unannounced.remove(id_bytes(id)).map_err(state_db_error)?;
         Ok(())
     }
 
@@ -1024,11 +1138,8 @@ impl CurvyDepositState for RedbCurvyDepositState {
         {
             let notes = write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
             let deposits = write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
-            let expected = deposits
-                .get(id_bytes(id))
-                .map_err(state_db_error)?
-                .and_then(|value| ExpectedDeposit::decode(&value.value()).at(unix_now()))
-                .unwrap_or_default();
+            let unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+            let expected = Self::expected_amount_in(&deposits, &unannounced, id)?;
             let mut total = HoprBalance::zero();
             let (start, end) = session_note_range(id);
             for entry in notes.range(start..=end).map_err(state_db_error)? {
@@ -1042,7 +1153,7 @@ impl CurvyDepositState for RedbCurvyDepositState {
                 total += amount;
                 owned.push(note_id_of(&key));
             }
-            if total < expected {
+            if expected == ExpectedAmount::Unknown || total < expected.announced() {
                 return Ok(false);
             }
         }
@@ -1111,18 +1222,18 @@ impl CurvyDepositState for RedbCurvyDepositState {
             deposits
                 .insert(id_bytes(id), expected.encode())
                 .map_err(state_db_error)?;
+            let mut unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+            unannounced.remove(id_bytes(id)).map_err(state_db_error)?;
         }
         write.commit().map_err(state_db_error)?;
         Ok(true)
     }
 
-    fn expected_amount(&self, id: &PixAddressId) -> Result<Option<HoprBalance>, CurvyStateError> {
+    fn expected_amount(&self, id: &PixAddressId) -> Result<ExpectedAmount, CurvyStateError> {
         let read = self.db.begin_read().map_err(state_db_error)?;
         let deposits = read.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
-        Ok(deposits
-            .get(id_bytes(id))
-            .map_err(state_db_error)?
-            .and_then(|value| ExpectedDeposit::decode(&value.value()).at(unix_now())))
+        let unannounced = read.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+        Self::expected_amount_in(&deposits, &unannounced, id)
     }
 
     fn owned_note_ids(&self) -> Result<Vec<String>, CurvyStateError> {
@@ -1146,6 +1257,10 @@ impl CurvyDepositState for RedbCurvyDepositState {
                 .map_err(state_db_error)?;
             let existed = table.insert(id_bytes(id), sealed).map_err(state_db_error)?.is_some();
             if !existed {
+                if let Some(now) = unix_now() {
+                    let mut unannounced = write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
+                    unannounced.insert(id_bytes(id), now).map_err(state_db_error)?;
+                }
                 let cursors = write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
                 let mut floors = write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
                 for kind in [CurvyEventKind::Pending, CurvyEventKind::Committed] {
@@ -1213,6 +1328,7 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.delete_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.delete_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.delete_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.delete_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
         write.delete_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.open_table(CURSOR_TABLE).map_err(state_db_error)?;
         write.open_table(OWNED_NOTES_TABLE).map_err(state_db_error)?;
@@ -1220,6 +1336,7 @@ impl CurvyDepositState for RedbCurvyDepositState {
         write.open_table(SCAN_SECRETS_TABLE).map_err(state_db_error)?;
         write.open_table(REPLAY_FLOORS_TABLE).map_err(state_db_error)?;
         write.open_table(EXPECTED_DEPOSITS_TABLE).map_err(state_db_error)?;
+        write.open_table(UNANNOUNCED_TABLE).map_err(state_db_error)?;
         write.open_table(SPENT_NOTES_TABLE).map_err(state_db_error)?;
         write.commit().map_err(state_db_error)
     }
@@ -1237,12 +1354,12 @@ mod expected_deposit_tests {
             announced_at: 10_000_000,
         };
         assert_eq!(ExpectedDeposit::decode(&expected.encode()), expected);
-        let seven = Some(HoprBalance::from(U256::from(7_u8)));
+        let seven = ExpectedAmount::AtLeast(HoprBalance::from(U256::from(7_u8)));
         let window = DEPOSIT_COMPLETION_WINDOW.as_secs();
         for (now, waited_for) in [
             (Some(10_000_000), seven),
             (Some(10_000_000 + window - 1), seven),
-            (Some(10_000_000 + window), None),
+            (Some(10_000_000 + window), ExpectedAmount::Elapsed),
             // The clock is behind now, or was ahead when the deposit was announced.
             (Some(10_000_000 - window), seven),
             // The clock is not usable now.

@@ -383,33 +383,69 @@ where
         scan_secret: CurvyScanSecret,
         minimum: HoprBalance,
     ) -> Result<futures::channel::oneshot::Receiver<HoprBalance>, CurvyStateError> {
+        self.watch_if(id, address, scan_secret, minimum, || Ok(true))
+            .map(|receiver| receiver.expect("the watch was accepted"))
+    }
+
+    /// Like [`watch`](Self::watch), and stores `minimum` as the expected amount of the deposit to
+    /// `address` once everything that can refuse the watch is checked: a refused announcement
+    /// leaves nothing behind. `None` if the allocation is settled.
+    pub(super) fn announce(
+        &self,
+        id: PixAddressId,
+        address: BjjPublicKey,
+        scan_secret: CurvyScanSecret,
+        minimum: HoprBalance,
+    ) -> Result<Option<futures::channel::oneshot::Receiver<HoprBalance>>, CurvyStateError> {
+        self.watch_if(id, address, scan_secret, minimum, || {
+            self.state.store_expected_amount(&id, &address, minimum)
+        })
+    }
+
+    /// Watches `id` if `accept` returns `true`; `None` if not. It runs after every check that can
+    /// refuse the watch and before anybody waits, with the waiters locked.
+    fn watch_if(
+        &self,
+        id: PixAddressId,
+        address: BjjPublicKey,
+        scan_secret: CurvyScanSecret,
+        minimum: HoprBalance,
+        accept: impl FnOnce() -> Result<bool, CurvyStateError>,
+    ) -> Result<Option<futures::channel::oneshot::Receiver<HoprBalance>>, CurvyStateError> {
         bjj_point(&address).map_err(|error| CurvyStateError::Corrupt(format!("invalid watch owner: {error}")))?;
         let (sender, receiver) = futures::channel::oneshot::channel();
         // Serialize the persisted-state check with completion notifications. This
         // prevents a completion from landing between the check and waiter insert.
         let mut waiters = self.waiters.lock();
         let committed = self.state.committed_amount(&id)?;
-        if committed >= minimum {
-            let _ = sender.send(committed);
+        let request = if committed >= minimum {
+            None
         } else {
-            let request = ReplayFrom {
+            Some(ReplayFrom {
                 pending: self.state.replay_floor(&id, CurvyEventKind::Pending)?,
                 committed: self.state.replay_floor(&id, CurvyEventKind::Committed)?,
-            };
+            })
+        };
+        if let Some(watched) = waiters.get(&id) {
+            if watched.address != address {
+                return Err(CurvyStateError::Corrupt(
+                    "PIX allocation ID was registered with two different addresses".to_owned(),
+                ));
+            }
+            if watched.scan_secret.public() != scan_secret.public() {
+                return Err(CurvyStateError::Corrupt(
+                    "PIX allocation ID was registered with two different Curvy scan identities".to_owned(),
+                ));
+            }
+        }
+        if !accept()? {
+            return Ok(None);
+        }
+        if request.is_none() {
+            let _ = sender.send(committed);
+        } else {
             match waiters.entry(id) {
-                Entry::Occupied(mut entry) => {
-                    if entry.get().address != address {
-                        return Err(CurvyStateError::Corrupt(
-                            "PIX allocation ID was registered with two different addresses".to_owned(),
-                        ));
-                    }
-                    if entry.get().scan_secret.public() != scan_secret.public() {
-                        return Err(CurvyStateError::Corrupt(
-                            "PIX allocation ID was registered with two different Curvy scan identities".to_owned(),
-                        ));
-                    }
-                    entry.get_mut().waiters.push(DepositWaiter { minimum, sender });
-                }
+                Entry::Occupied(mut entry) => entry.get_mut().waiters.push(DepositWaiter { minimum, sender }),
                 Entry::Vacant(entry) => {
                     entry.insert(WatchedAllocation {
                         address,
@@ -422,9 +458,9 @@ where
             // allocation. Request one historical pass with the complete current watch
             // set, from the allocation's replay floor. If registration races a pass,
             // the worker observes the request on the next outer iteration.
-            self.restore_failed_replay(Some(request));
+            self.restore_failed_replay(request);
         }
-        Ok(receiver)
+        Ok(Some(receiver))
     }
 
     /// Waits until a pass that starts after this call has scanned everything the index holds,

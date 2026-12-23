@@ -122,7 +122,7 @@ lazy_static::lazy_static! {
     pub(crate) static ref METRIC_PIX_LAST_SWEEP: hopr_api::types::telemetry::MultiGauge =
         hopr_api::types::telemetry::MultiGauge::new(
             "hopr_strategy_pix_last_sweep_hopr",
-            "wxHOPR moved by the most recent sweep, which can cover several SSAs, in base units",
+            "wxHOPR moved by the most recent sweep, which can cover several SSAs, in whole wxHOPR",
             &["pool"],
         ).unwrap();
 }
