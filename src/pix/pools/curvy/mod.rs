@@ -2690,11 +2690,12 @@ where
         self.ensure_reconciled().await?;
         let mut outcomes = Vec::with_capacity(keys.len());
         let mut alone = Vec::new();
+        // Each with the note count that did not fit an earlier proof, or zero before the first read.
         let mut waiting = std::collections::VecDeque::with_capacity(keys.len());
         let mut seen = std::collections::HashSet::with_capacity(keys.len());
         for (id, key) in keys {
             if seen.insert(*id) {
-                waiting.push_back((*id, key));
+                waiting.push_back((*id, key, 0));
             } else {
                 tracing::warn!(allocation = ?id, "allocation listed twice in one batch withdrawal; sweeping it once");
             }
@@ -2705,8 +2706,13 @@ where
             // Too large for what is left of this proof; first in line for the next one.
             let mut next = std::collections::VecDeque::new();
             while free > 0
-                && let Some((id, key)) = waiting.pop_front()
+                && let Some((id, key, known_slots)) = waiting.pop_front()
             {
+                // Reading the notes asks the index about each one: not for a proof they cannot fit.
+                if known_slots > free {
+                    next.push_back((id, key, known_slots));
+                    continue;
+                }
                 match self.stored_notes(&id, key).await {
                     Ok(stored) => {
                         let slots = stored.unspent.iter().filter(|note| has_value(note)).count();
@@ -2714,7 +2720,7 @@ where
                         if slots == 0 || slots > sdk::MAX_WITHDRAWAL_INPUTS || !stored.is_complete() {
                             alone.push((id, key));
                         } else if slots > free {
-                            next.push_back((id, key));
+                            next.push_back((id, key, slots));
                         } else {
                             free -= slots;
                             group.push((id, key, stored));

@@ -547,6 +547,35 @@ pub trait CurvyDepositState: Send + Sync + 'static {
     ///
     /// The check and the removal must be atomic: the recovery key is deleted once this returns
     /// `true`, so a note that is recorded in between is lost.
+    ///
+    /// ```
+    /// # use hopr_api::node::PixAddressId;
+    /// # use hopr_api::types::crypto::prelude::{BjjPublicKey, Bn254Keypair, CurvyScanSecret, PublicKey};
+    /// # use hopr_api::types::primitive::prelude::{BytesRepresentable, HoprBalance};
+    /// # use hopr_strategy::pix::pools::curvy::{CurvyDepositState, RedbCurvyDepositState};
+    /// let dir = tempfile::tempdir()?;
+    /// let state = RedbCurvyDepositState::open(dir.path().join("curvy-pix.redb"), "correct horse battery")?;
+    /// let id = PixAddressId::try_from(&[7u8; PixAddressId::SIZE][..])?;
+    /// let mut secret = [0u8; 32];
+    /// secret[31] = 1;
+    /// let address = BjjPublicKey::from_privkey(&secret)?;
+    /// let scan_secret = CurvyScanSecret::new(
+    ///     Bn254Keypair::from_secret_be(&secret)?,
+    ///     PublicKey::from_privkey(&secret)?,
+    /// );
+    /// state.store_scan_secret(&id, &scan_secret)?;
+    ///
+    /// // The deposit is announced, and a withdrawal of a note lands that the store does not hold.
+    /// assert!(state.store_expected_amount(&id, &address, HoprBalance::new_base(1))?);
+    /// let spent = ["0x0000000000000000000000000000000000000000000000000000000000000001".to_owned()];
+    /// state.mark_spent(&id, &spent)?;
+    /// assert_eq!(state.marked_spent(&id)?, spent);
+    ///
+    /// // The notes in the store are not worth the deposit yet, so the allocation stays open.
+    /// assert!(!state.settle_sweep(&id, &spent)?);
+    /// assert!(state.scan_secret(&id)?.is_some());
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError>;
 
     /// Remembers that a withdrawal of the notes `note_ids` of `id` has landed.

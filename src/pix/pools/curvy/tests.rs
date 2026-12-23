@@ -1872,6 +1872,8 @@ struct ScriptedIndex {
     /// row and treats the whole index as final.
     head: parking_lot::Mutex<Option<(u64, u64)>>,
     spent_nullifiers: parking_lot::Mutex<HashSet<String>>,
+    /// How often a nullifier was asked for.
+    nullifier_calls: std::sync::atomic::AtomicUsize,
     /// What to run on the next `nullifier_spent` call, simulating an event landing meanwhile.
     on_nullifier_check: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     known_notes: parking_lot::Mutex<Option<HashSet<String>>>,
@@ -2010,6 +2012,7 @@ impl CurvyIndexSource for ScriptedIndex {
     }
 
     async fn nullifier_spent(&self, nullifier: String) -> Result<bool, String> {
+        self.nullifier_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(on_nullifier_check) = self.on_nullifier_check.lock().take() {
             on_nullifier_check();
         }
@@ -4100,6 +4103,35 @@ async fn a_batch_sweep_leaves_an_uncommitted_allocation_to_the_single_path() -> 
         outcomes
             .iter()
             .any(|outcome| matches!(outcome, Err(StrategyError::CriteriaNotSatisfied)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn packing_reads_an_allocation_again_only_for_a_proof_it_can_fit() -> anyhow::Result<()> {
+    let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(5)).await?;
+    let pool = &harness.pool;
+    let mut keys = Vec::new();
+    // Three allocations of three notes fit one proof and leave a slot nobody can use.
+    for index in 1..=12_u32 {
+        let (id, owner) = (pix_id(index), BjjKeypair::random());
+        for note in 0..3 {
+            record_committed_note(pool.state(), id, &owner, 10, u64::from(3 * index + note))?;
+        }
+        keys.push((id, owner));
+    }
+
+    let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
+
+    assert_eq!(outcomes.len(), 12);
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    let proofs = harness.adapter.owner_withdrawals.lock();
+    assert!(proofs.iter().all(|(_, owners)| owners.len() == 3), "{proofs:?}");
+    assert_eq!(proofs.len(), 4);
+    let lookups = harness.index.nullifier_calls.load(Ordering::SeqCst);
+    assert!(
+        lookups <= 2 * 36,
+        "each note is looked up at most twice, not {lookups} times"
     );
     Ok(())
 }
