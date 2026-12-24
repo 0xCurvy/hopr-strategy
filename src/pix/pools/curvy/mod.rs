@@ -1010,6 +1010,25 @@ fn batch_item_outcome(error: &StrategyError, id: PixAddressId) -> Result<(PixAdd
     Err(clone_error(error))
 }
 
+/// The share of a failed allocation of an id that occurs more than once in the batch. If the
+/// failure carries progress, the id may have been paid once: its share never counts as fund-free
+/// then, whatever the class of the failure and whichever list names the id.
+fn repeated_item_error(error: &StrategyError) -> StrategyError {
+    match adapter_error(error) {
+        Some(sdk::RsSdkCurvyAdapterError::WithProgress { error: failure, .. }) if class_moved_no_funds(failure) => {
+            CurvyDepositPoolError::Adapter(
+                sdk::RsSdkCurvyAdapterError::AfterSubmission {
+                    source: anyhow::anyhow!("{failure}"),
+                    out_of_funding: is_out_of_funding(error),
+                }
+                .into(),
+            )
+            .into()
+        }
+        _ => clone_error(error),
+    }
+}
+
 /// Rebuilds a [`CurvyDepositPoolError`]. Only the variants that can reach a batch outcome are
 /// reproduced; the rest become an opaque `Adapter` error, which is ambiguous.
 fn curvy_clone(error: &CurvyDepositPoolError) -> CurvyDepositPoolError {
@@ -2621,7 +2640,7 @@ where
                 // failure, except where the journal tells an item's own outcome apart. An id that
                 // occurs more than once keeps the whole failure: the journal keys its record by id
                 // and cannot tell the entries apart.
-                Err(error) if occurrences[&id] > 1 => Err(clone_error(error)),
+                Err(error) if occurrences[&id] > 1 => Err(repeated_item_error(error)),
                 Err(error) => batch_item_outcome(error, id),
             });
         }
