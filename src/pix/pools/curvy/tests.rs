@@ -40,10 +40,11 @@ use hopr_api::{
 };
 
 use super::{
-    CommittedCurvyNote, CurvyDepositData, CurvyDepositPool, CurvyDepositPoolConfig, CurvyDepositState, CurvyEventKind,
-    CurvyIndexSource, CurvyNoteSource, CurvyOwnersWithdrawalOutcome, CurvySdkAdapter, CurvyShielding, CurvyStateError,
-    CurvySubmission, CurvyWithdrawalOutcome, DEPOSIT_COMPLETION_WINDOW, DetectedCurvyNote, ExpectedAmount,
-    OwnedCurvyDeposit, RedbCurvyDepositState, RsCoreCurvyNoteDetector,
+    CommittedCurvyNote, CurvyDepositData, CurvyDepositPool, CurvyDepositPoolConfig, CurvyDepositPoolError,
+    CurvyDepositState, CurvyEventKind, CurvyIndexSource, CurvyNoteSource, CurvyOwnersWithdrawalOutcome,
+    CurvySdkAdapter, CurvyShielding, CurvyStateError, CurvySubmission, CurvyWithdrawalOutcome,
+    DEPOSIT_COMPLETION_WINDOW, DetectedCurvyNote, ExpectedAmount, OwnedCurvyDeposit, RedbCurvyDepositState,
+    RsCoreCurvyNoteDetector, SettleOutcome, SettledSweep, committed_note_id,
     detect::{bjj_point, public_key_from_dec, scan_public_key_dec, shared_secret_from_scan_match},
     lifecycle::{CurvyLifecycleError, CurvyLifecycleTracker, ReplayFrom},
     sdk::{RsSdkCurvyAdapterError, ShieldResend},
@@ -339,7 +340,12 @@ fn redb_state_recovers_complete_notes_for_withdrawal_after_restart() -> anyhow::
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note.id(), expected_note_id);
     assert_eq!(notes[0].leaf_index, 7);
-    assert!(reopened.settle_sweep(&id, &[fixture.note_id])?);
+    let safe = Address::from(SAFE);
+    reopened.mark_spent(&id, std::slice::from_ref(&fixture.note_id), &safe)?;
+    assert_eq!(
+        reopened.settle_sweep(&id, &[fixture.note_id], &address, &safe)?,
+        SettleOutcome::Settled
+    );
     drop(reopened);
 
     let spent_reopened = RedbCurvyDepositState::open(&path, TEST_PASSWORD)?;
@@ -899,7 +905,12 @@ fn assert_insert_edge<S: CurvyDepositState>(state: &S) -> anyhow::Result<()> {
         .expect("fixture is owned");
     state.record_completion(&fixture.note_id, 1, &cursor)?;
     assert!(state.store_expected_amount(&fixture.id, &fixture.address, ten())?);
-    assert!(state.settle_sweep(&fixture.id, &[fixture.note_id])?);
+    let safe = Address::from(SAFE);
+    state.mark_spent(&fixture.id, std::slice::from_ref(&fixture.note_id), &safe)?;
+    assert_eq!(
+        state.settle_sweep(&fixture.id, &[fixture.note_id], &fixture.address, &safe)?,
+        SettleOutcome::Settled
+    );
     let late_id = format!("0x{:064x}", 77);
     assert!(!state.record_owned_candidate_if_new(&late_id, late, &later)?);
     assert!(state.owned_note_ids()?.is_empty(), "a settled allocation takes no note");
@@ -1551,7 +1562,13 @@ impl CurvyDepositState for FloorlessState {
         self.0.owns_value_besides(id, note_ids)
     }
 
-    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
+    fn settle_sweep(
+        &self,
+        id: &PixAddressId,
+        spent_note_ids: &[String],
+        owner: &BjjPublicKey,
+        dst: &Address,
+    ) -> Result<SettleOutcome, CurvyStateError> {
         let failing = {
             let mut left = self.3.lock();
             let failing = *left > 0;
@@ -1561,11 +1578,19 @@ impl CurvyDepositState for FloorlessState {
         if failing {
             return Err(CurvyStateError::Corrupt(format!("cannot settle {id:?}")));
         }
-        self.0.settle_sweep(id, spent_note_ids)
+        self.0.settle_sweep(id, spent_note_ids, owner, dst)
     }
 
-    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
-        self.0.mark_spent(id, note_ids)
+    fn settled_sweep(&self, id: &PixAddressId) -> Result<Option<SettledSweep>, CurvyStateError> {
+        self.0.settled_sweep(id)
+    }
+
+    fn record_withdrawal(&self, id: &PixAddressId, note_ids: &[String], dst: &Address) -> Result<(), CurvyStateError> {
+        self.0.record_withdrawal(id, note_ids, dst)
+    }
+
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String], dst: &Address) -> Result<(), CurvyStateError> {
+        self.0.mark_spent(id, note_ids, dst)
     }
 
     fn marked_spent(&self, id: &PixAddressId) -> Result<Vec<String>, CurvyStateError> {
@@ -1743,12 +1768,26 @@ impl CurvyDepositState for RacySecretState {
         self.0.owns_value_besides(id, note_ids)
     }
 
-    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyStateError> {
-        self.0.settle_sweep(id, spent_note_ids)
+    fn settle_sweep(
+        &self,
+        id: &PixAddressId,
+        spent_note_ids: &[String],
+        owner: &BjjPublicKey,
+        dst: &Address,
+    ) -> Result<SettleOutcome, CurvyStateError> {
+        self.0.settle_sweep(id, spent_note_ids, owner, dst)
     }
 
-    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyStateError> {
-        self.0.mark_spent(id, note_ids)
+    fn settled_sweep(&self, id: &PixAddressId) -> Result<Option<SettledSweep>, CurvyStateError> {
+        self.0.settled_sweep(id)
+    }
+
+    fn record_withdrawal(&self, id: &PixAddressId, note_ids: &[String], dst: &Address) -> Result<(), CurvyStateError> {
+        self.0.record_withdrawal(id, note_ids, dst)
+    }
+
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String], dst: &Address) -> Result<(), CurvyStateError> {
+        self.0.mark_spent(id, note_ids, dst)
     }
 
     fn marked_spent(&self, id: &PixAddressId) -> Result<Vec<String>, CurvyStateError> {
@@ -2063,6 +2102,8 @@ struct RecordingAdapter {
     withdrawals: parking_lot::Mutex<Vec<(Address, usize)>>,
     /// How many upcoming `withdraw` calls answer "the index did not reconcile with the chain".
     sweep_lag_failures: parking_lot::Mutex<usize>,
+    /// What the upcoming `withdraw` calls fail with, in order.
+    withdraw_failures: parking_lot::Mutex<VecDeque<RsSdkCurvyAdapterError>>,
     /// Every `withdraw` and `withdraw_owners` call, successful or not.
     withdraw_attempts: parking_lot::Mutex<usize>,
     /// Every successful `withdraw_owners` call: the destination and, per allocation, how many
@@ -2174,6 +2215,9 @@ impl CurvySdkAdapter for RecordingAdapter {
                 return Err(sdk_failure(INDEX_LAG));
             }
         }
+        if let Some(error) = self.withdraw_failures.lock().pop_front() {
+            return Err(error);
+        }
         if let Some(on_withdraw) = self.on_withdraw.lock().take() {
             on_withdraw();
         }
@@ -2262,6 +2306,8 @@ impl CurvySdkAdapter for RecordingAdapter {
 }
 
 const SAFE: [u8; 20] = [0x5a; 20];
+/// A Safe the node moves to between two sweeps.
+const NEXT_SAFE: [u8; 20] = [0xa5; 20];
 
 type ChainNodeOf = ChainNode<
     Arc<crate::testing::TestChainConnector<crate::testing::BlokliTestClient<crate::testing::FullStateEmulator>>>,
@@ -2784,12 +2830,21 @@ fn record_owned_note(
     Ok(note_id)
 }
 
-/// Marks every committed note of `id` as spent on chain.
+/// Marks every committed note of `id` as spent on chain, by a withdrawal of this pool to [`SAFE`]
+/// whose outcome was lost.
 fn spend_committed_notes(harness: &Harness, id: &PixAddressId) -> anyhow::Result<()> {
     spend_notes(&harness.index, harness.pool.state(), id)
 }
 
 fn spend_notes(index: &ScriptedIndex, state: &impl CurvyDepositState, id: &PixAddressId) -> anyhow::Result<()> {
+    for note in state.committed_notes(id)? {
+        state.record_withdrawal(id, &[committed_note_id(&note)], &Address::from(SAFE))?;
+    }
+    report_spent(index, state, id)
+}
+
+/// Has the index report every committed note of `id` as spent.
+fn report_spent(index: &ScriptedIndex, state: &impl CurvyDepositState, id: &PixAddressId) -> anyhow::Result<()> {
     for note in state.committed_notes(id)? {
         let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
         index.spent_nullifiers.lock().insert(format!("{nullifier:#066x}"));
@@ -2812,20 +2867,39 @@ fn index_note(
     Ok(note_id)
 }
 
-/// Sweeps the first of `keys`, on its own or as a batch of one, and returns its outcome.
+/// Sweeps the first of `keys` to [`SAFE`], on its own or as a batch of one, and returns its outcome.
 async fn sweep_first<S: CurvyDepositState>(
     pool: &CurvyDepositPool<ChainNodeOf, ScriptedIndex, RecordingAdapter, S>,
     keys: &[(PixAddressId, BjjKeypair)],
     batch: bool,
 ) -> Result<(), StrategyError> {
+    sweep_first_to(pool, keys, batch, Address::from(SAFE)).await
+}
+
+async fn sweep_first_to<S: CurvyDepositState>(
+    pool: &CurvyDepositPool<ChainNodeOf, ScriptedIndex, RecordingAdapter, S>,
+    keys: &[(PixAddressId, BjjKeypair)],
+    batch: bool,
+    dst: Address,
+) -> Result<(), StrategyError> {
     if batch {
-        let outcomes = pool.withdraw_multiple_deposits(&keys[..1], Address::from(SAFE)).await?;
+        let outcomes = pool.withdraw_multiple_deposits(&keys[..1], dst).await?;
         assert_eq!(outcomes.len(), 1);
         outcomes.into_iter().next().expect("one outcome").map(|_| ())
     } else {
-        pool.withdraw_deposit(&keys[0].0, &keys[0].1, Address::from(SAFE), None)
-            .await
+        pool.withdraw_deposit(&keys[0].0, &keys[0].1, dst, None).await
     }
+}
+
+/// Whether a sweep failed because spent notes may have gone to another destination.
+fn is_paid_elsewhere(result: &Result<(), StrategyError>) -> bool {
+    matches!(
+        result,
+        Err(StrategyError::Other(error)) if matches!(
+            error.downcast_ref::<CurvyDepositPoolError>(),
+            Some(CurvyDepositPoolError::PaidElsewhere { .. })
+        )
+    )
 }
 
 /// Records an uncommitted note of ten for `id`, and returns what commits it.
@@ -2984,13 +3058,7 @@ async fn a_batch_sweep_counts_an_allocation_whose_notes_are_all_spent_as_swept()
     let pool = &harness.pool;
     let keys = committed_allocations(pool.state(), 2)?;
     let (spent_id, _) = keys[0];
-    let note = &pool.state().committed_notes(&spent_id)?[0];
-    let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
-    harness
-        .index
-        .spent_nullifiers
-        .lock()
-        .insert(format!("{nullifier:#066x}"));
+    spend_committed_notes(&harness, &spent_id)?;
 
     let outcomes = pool.withdraw_multiple_deposits(&keys, Address::from(SAFE)).await?;
 
@@ -3178,8 +3246,10 @@ async fn a_spent_note_the_scan_finds_again_does_not_keep_the_sweep_going() -> an
         index_note(&harness.index, data.scan_key(), &address, "12", 7)?;
         pool.notify_deposit(id, address, twenty())?.await?;
         spend_committed_notes(&harness, &id)?;
-        // Both notes are spent, and the store knows only one of them.
-        pool.state().forget_notes(&id, &[first])?;
+        // Both notes are spent, and the store holds only one of them.
+        let first = [first];
+        pool.state().forget_notes(&id, &first)?;
+        pool.state().record_withdrawal(&id, &first, &Address::from(SAFE))?;
         let passes = harness.index.pending_calls.load(Ordering::SeqCst);
 
         let swept = tokio::time::timeout(Duration::from_secs(10), sweep_first(pool, &[(id, owner)], batch)).await?;
@@ -3626,7 +3696,13 @@ fn a_store_without_announcements_waits_for_its_allocations_from_its_first_open()
 
     let state = RedbCurvyDepositState::open(&path, "password")?;
     assert_eq!(state.expected_amount(&id)?, ExpectedAmount::Unknown);
-    assert!(!state.settle_sweep(&id, &spent)?, "another note may be missing");
+    let safe = Address::from(SAFE);
+    state.mark_spent(&id, &spent, &safe)?;
+    assert_eq!(
+        state.settle_sweep(&id, &spent, owner.public(), &safe)?,
+        SettleOutcome::Open,
+        "another note may be missing"
+    );
     state.backdate_expected_deposits(DEPOSIT_COMPLETION_WINDOW)?;
     drop(state);
 
@@ -3636,7 +3712,10 @@ fn a_store_without_announcements_waits_for_its_allocations_from_its_first_open()
         ExpectedAmount::Elapsed,
         "a later open does not start the wait again"
     );
-    assert!(state.settle_sweep(&id, &spent)?);
+    assert_eq!(
+        state.settle_sweep(&id, &spent, owner.public(), &safe)?,
+        SettleOutcome::Settled
+    );
     assert!(state.scan_secret(&id)?.is_none());
     Ok(())
 }
@@ -3731,6 +3810,255 @@ async fn a_note_taken_by_a_partial_withdrawal_counts_once_towards_the_deposit() 
 }
 
 #[tokio::test]
+async fn a_sweep_to_another_destination_than_the_landed_one_keeps_the_key() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        for outcome_lost in [false, true] {
+            let case = format!("batch {batch}, outcome lost {outcome_lost}");
+            let harness = harness(RecordingAdapter::consistent(), Duration::from_millis(1500)).await?;
+            let pool = &harness.pool;
+            let (keys, _) = paid_allocations(&harness, 1).await?;
+            let id = keys[0].0;
+            if outcome_lost {
+                // The withdrawal lands, but the pool only sees an error.
+                harness.adapter.withdraw_failures.lock().push_back(sdk_failure("lost"));
+                harness
+                    .adapter
+                    .owner_withdraw_failures
+                    .lock()
+                    .push_back(sdk_failure("lost"));
+            } else {
+                // The withdrawal is reported, but the scan after it fails.
+                let index = Arc::clone(&harness.index);
+                *harness.adapter.on_withdraw.lock() = Some(Box::new(move || {
+                    index.fail_pending.store(true, Ordering::SeqCst);
+                }));
+            }
+            assert!(sweep_first(pool, &keys, batch).await.is_err(), "{case}");
+            harness.index.fail_pending.store(false, Ordering::SeqCst);
+            report_spent(&harness.index, pool.state(), &id)?;
+
+            let elsewhere = sweep_first_to(pool, &keys, batch, Address::from(NEXT_SAFE)).await;
+            assert!(is_paid_elsewhere(&elsewhere), "{case}: {elsewhere:?}");
+            assert!(pool.state().scan_secret(&id)?.is_some(), "{case}: nothing is removed");
+            assert_eq!(pool.state().committed_notes(&id)?.len(), 1, "{case}");
+
+            let same = sweep_first(pool, &keys, batch).await;
+            assert!(same.is_ok(), "{case}: {same:?}");
+            assert_eq!(*harness.adapter.withdraw_attempts.lock(), 1, "{case}: withdrawn once");
+            assert!(pool.state().scan_secret(&id)?.is_none(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deposit_withdrawn_to_two_destinations_does_not_count_as_swept_to_either() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        let harness = harness(RecordingAdapter::consistent(), Duration::from_millis(1500)).await?;
+        let pool = &harness.pool;
+        let (id, owner, scan_key) = half_paid_allocation(&harness).await?;
+        let address = *owner.public();
+        let keys = [(id, owner)];
+        assert!(sweep_first(pool, &keys, batch).await.is_err(), "the rest is missing");
+        index_note(&harness.index, &scan_key, &address, "12", 7)?;
+
+        let rest = sweep_first_to(pool, &keys, batch, Address::from(NEXT_SAFE)).await;
+
+        assert!(is_paid_elsewhere(&rest), "batch {batch}: {rest:?}");
+        assert_eq!(
+            *harness.adapter.withdraw_attempts.lock(),
+            2,
+            "batch {batch}: the rest is still withdrawn"
+        );
+        for dst in [Address::from(SAFE), Address::from(NEXT_SAFE)] {
+            let again = sweep_first_to(pool, &keys, batch, dst).await;
+            assert!(is_paid_elsewhere(&again), "batch {batch}, {dst}: {again:?}");
+        }
+        assert_eq!(*harness.adapter.withdraw_attempts.lock(), 2);
+        assert!(pool.state().scan_secret(&id)?.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spent_note_no_withdrawal_is_known_of_does_not_count_as_swept() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        let harness = harness(RecordingAdapter::consistent(), Duration::from_millis(1500)).await?;
+        let pool = &harness.pool;
+        let (keys, _) = paid_allocations(&harness, 1).await?;
+        let id = keys[0].0;
+        report_spent(&harness.index, pool.state(), &id)?;
+
+        let swept = sweep_first(pool, &keys, batch).await;
+
+        assert!(is_paid_elsewhere(&swept), "batch {batch}: {swept:?}");
+        assert!(harness.adapter.withdrawals.lock().is_empty());
+        assert!(pool.state().scan_secret(&id)?.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sweep_repeated_for_a_settled_allocation_succeeds() -> anyhow::Result<()> {
+    for batch in [false, true] {
+        let harness = harness(RecordingAdapter::consistent(), Duration::from_millis(1500)).await?;
+        let pool = &harness.pool;
+        let (mut keys, _) = paid_allocations(&harness, 2).await?;
+        let (never_settled, _) = keys.pop().expect("two allocations");
+        let id = keys[0].0;
+        assert!(sweep_first(pool, &keys, batch).await.is_ok(), "batch {batch}");
+        assert!(pool.state().scan_secret(&id)?.is_none());
+
+        let again = sweep_first(pool, &keys, batch).await;
+        assert!(again.is_ok(), "batch {batch}: {again:?}");
+        let elsewhere = sweep_first_to(pool, &keys, batch, Address::from(NEXT_SAFE)).await;
+        assert!(is_paid_elsewhere(&elsewhere), "batch {batch}: {elsewhere:?}");
+        let partial = pool
+            .withdraw_deposit(&id, &keys[0].1, Address::from(SAFE), Some(ten()))
+            .await;
+        assert!(
+            matches!(partial, Err(StrategyError::CriteriaNotSatisfied)),
+            "{partial:?}"
+        );
+        let other_key = sweep_first(pool, &[(id, BjjKeypair::random())], batch).await;
+        assert!(
+            matches!(other_key, Err(StrategyError::CriteriaNotSatisfied)),
+            "batch {batch}: {other_key:?}"
+        );
+        assert_eq!(*harness.adapter.withdraw_attempts.lock(), 1, "withdrawn once");
+
+        // An allocation whose notes and scan secret are gone without a sweep.
+        let notes = pool.state().owned_note_ids()?;
+        pool.state().forget_notes(&never_settled, &notes)?;
+        pool.state().remove_scan_secret(&never_settled)?;
+        let lost = sweep_first(pool, &[(never_settled, BjjKeypair::random())], batch).await;
+        assert!(
+            matches!(lost, Err(StrategyError::CriteriaNotSatisfied)),
+            "batch {batch}: {lost:?}"
+        );
+
+        // Once the id can be paid again, the earlier sweep says nothing about it.
+        pool.generate_deposit_data(&id).await?;
+        assert!(pool.state().settled_sweep(&id)?.is_none());
+        assert!(sweep_first(pool, &keys, batch).await.is_err(), "batch {batch}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_allocation_settles_only_to_the_destination_of_all_its_withdrawals() -> anyhow::Result<()> {
+    let state = RedbCurvyDepositState::in_memory()?;
+    let owner = BjjKeypair::random();
+    let (safe, other) = (Address::from(SAFE), Address::from(NEXT_SAFE));
+    let unknown = [None, None];
+    // What is recorded for the only note of an allocation, and where it settles to then.
+    type Record = (&'static str, Address);
+    let cases: [(&[Record], [Option<SettleOutcome>; 2]); 7] = [
+        (&[], unknown),
+        (&[("attempt", safe)], [Some(SettleOutcome::Settled), None]),
+        (
+            &[("attempt", safe), ("attempt", safe)],
+            [Some(SettleOutcome::Settled), None],
+        ),
+        (&[("attempt", safe), ("attempt", other)], unknown),
+        (&[("attempt", safe), ("attempt", other), ("attempt", other)], unknown),
+        (
+            &[("attempt", safe), ("attempt", other), ("land", other)],
+            [None, Some(SettleOutcome::Settled)],
+        ),
+        (
+            &[("land", safe), ("attempt", other)],
+            [Some(SettleOutcome::Settled), None],
+        ),
+    ];
+    let ids = (1..=7).map(pix_id).collect::<Vec<_>>();
+    for (index, (records, settles)) in cases.into_iter().enumerate() {
+        let id = ids[index];
+        let spent = [record_committed_note(&state, id, &owner, 10, index as u64 + 1)?];
+        for (kind, dst) in records {
+            match *kind {
+                "attempt" => state.record_withdrawal(&id, &spent, dst)?,
+                _ => state.mark_spent(&id, &spent, dst)?,
+            }
+        }
+
+        // The destination it does not settle to first, since settling removes the notes.
+        let mut destinations = [(safe, settles[0]), (other, settles[1])];
+        destinations.sort_by_key(|(_, settles)| settles.is_some());
+        for (dst, settles) in destinations {
+            assert_eq!(
+                state.settle_sweep(&id, &spent, owner.public(), &dst)?,
+                settles.unwrap_or(SettleOutcome::PaidElsewhere),
+                "case {index}, {dst}"
+            );
+            let settled = settles.map(|_| SettledSweep {
+                owner: *owner.public(),
+                dst,
+            });
+            assert_eq!(state.settled_sweep(&id)?, settled, "case {index}, {dst}");
+            assert_eq!(
+                state.scan_secret(&id)?.is_none(),
+                settled.is_some(),
+                "case {index}, {dst}"
+            );
+        }
+    }
+
+    assert!(state.settled_sweep(&ids[1])?.is_some());
+    state.wipe_chain_state()?;
+    assert!(state.settled_sweep(&ids[1])?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_note_from_before_withdrawals_were_kept_settles_only_by_one_that_landed() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("curvy-pix.redb");
+    let owner = BjjKeypair::random();
+    let safe = Address::from(SAFE);
+    let (old, new, swept) = (pix_id(1), pix_id(2), pix_id(3));
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    let old_note = [record_committed_note(&state, old, &owner, 10, 1)?];
+    state.forget_withdrawals()?;
+    drop(state);
+
+    // The earlier version may have submitted a withdrawal to another destination that lands now.
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    assert!(
+        state.marked_spent(&old)?.is_empty(),
+        "it is still offered for withdrawal"
+    );
+    let new_note = [record_committed_note(&state, new, &owner, 10, 2)?];
+    state.record_withdrawal(&old, &old_note, &safe)?;
+    state.record_withdrawal(&new, &new_note, &safe)?;
+    let swept_note = [record_committed_note(&state, swept, &owner, 10, 3)?];
+    state.mark_spent(&swept, &swept_note, &safe)?;
+    assert_eq!(
+        state.settle_sweep(&swept, &swept_note, owner.public(), &safe)?,
+        SettleOutcome::Settled
+    );
+    drop(state);
+
+    let state = RedbCurvyDepositState::open(&path, "password")?;
+    assert_eq!(
+        state.settle_sweep(&old, &old_note, owner.public(), &safe)?,
+        SettleOutcome::PaidElsewhere
+    );
+    assert_eq!(
+        state.settle_sweep(&new, &new_note, owner.public(), &safe)?,
+        SettleOutcome::Settled,
+        "only what the earlier version wrote is in doubt"
+    );
+    assert!(state.settled_sweep(&swept)?.is_some(), "a restart keeps it");
+    state.mark_spent(&old, &old_note, &safe)?;
+    assert_eq!(
+        state.settle_sweep(&old, &old_note, owner.public(), &safe)?,
+        SettleOutcome::Settled
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_note_whose_withdrawal_landed_is_not_offered_again() -> anyhow::Result<()> {
     for batch in [false, true] {
         let harness = harness(RecordingAdapter::consistent(), Duration::from_secs(2)).await?;
@@ -3800,16 +4128,22 @@ fn an_allocation_is_settled_once_its_expected_amount_is_spent() -> anyhow::Resul
     drop(state);
 
     let state = RedbCurvyDepositState::open(&path, "password")?;
-    assert!(!state.settle_sweep(&id, std::slice::from_ref(&first))?);
+    let safe = Address::from(SAFE);
+    assert_eq!(
+        state.settle_sweep(&id, std::slice::from_ref(&first), owner.public(), &safe)?,
+        SettleOutcome::Open
+    );
     assert_eq!(state.committed_notes(&id)?.len(), 1, "nothing is removed");
-    state.mark_spent(&id, std::slice::from_ref(&first))?;
+    state.mark_spent(&id, std::slice::from_ref(&first), &safe)?;
     assert_eq!(state.marked_spent(&id)?, vec![first.clone()]);
     assert!(state.marked_spent(&pix_id(2))?.is_empty());
     assert!(state.scan_secret(&id)?.is_some());
 
     let second = record_committed_note(&state, id, &owner, 25, 2)?;
-    assert!(
-        state.settle_sweep(&id, &[first, second])?,
+    state.mark_spent(&id, std::slice::from_ref(&second), &safe)?;
+    assert_eq!(
+        state.settle_sweep(&id, &[first, second], owner.public(), &safe)?,
+        SettleOutcome::Settled,
         "more than expected is enough"
     );
     assert!(state.marked_spent(&id)?.is_empty());
@@ -4093,8 +4427,11 @@ fn settling_a_sweep_empties_only_an_allocation_without_other_value() -> anyhow::
     let foreign = record_committed_note(&state, other, &owner, 10, 4)?;
     let owned = |state: &RedbCurvyDepositState| anyhow::Ok(state.owned_note_ids()?.into_iter().collect::<HashSet<_>>());
 
-    assert!(
-        !state.settle_sweep(&id, std::slice::from_ref(&swept))?,
+    let safe = Address::from(SAFE);
+    state.mark_spent(&id, &[swept.clone(), pending.clone()], &safe)?;
+    assert_eq!(
+        state.settle_sweep(&id, std::slice::from_ref(&swept), owner.public(), &safe)?,
+        SettleOutcome::Open,
         "a pending note is left"
     );
     assert_eq!(
@@ -4105,7 +4442,10 @@ fn settling_a_sweep_empties_only_an_allocation_without_other_value() -> anyhow::
     assert!(state.scan_secret(&id)?.is_some());
     assert!(state.replay_floor(&id, CurvyEventKind::Committed)?.is_some());
 
-    assert!(state.settle_sweep(&id, &[swept, pending])?);
+    assert_eq!(
+        state.settle_sweep(&id, &[swept, pending], owner.public(), &safe)?,
+        SettleOutcome::Settled
+    );
     assert_eq!(
         owned(&state)?,
         HashSet::from([foreign]),
@@ -4330,13 +4670,7 @@ async fn already_spent_notes_are_reconciled_away_before_sweeping() -> anyhow::Re
     notification.await?;
 
     // The chain already knows the nullifier: a sweep whose outcome was lost.
-    let note = &pool.state().committed_notes(&id)?[0];
-    let nullifier = U256::from_be_bytes(curvy_core::field::fr_to_be_32(&note.note.nullifier()));
-    harness
-        .index
-        .spent_nullifiers
-        .lock()
-        .insert(format!("{nullifier:#066x}"));
+    spend_committed_notes(&harness, &id)?;
 
     let result = pool.withdraw_deposit(&id, &owner, Address::from(SAFE), None).await;
     assert!(

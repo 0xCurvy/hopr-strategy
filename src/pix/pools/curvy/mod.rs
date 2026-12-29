@@ -150,7 +150,7 @@ pub use sdk::{
 use serde_with::{DisplayFromStr, serde_as};
 pub use state::{
     CurvyDepositState, CurvyEventKind, CurvyStateError, DEPOSIT_COMPLETION_WINDOW, ExpectedAmount,
-    RedbCurvyDepositState,
+    RedbCurvyDepositState, SettleOutcome, SettledSweep,
 };
 pub use token::VaultToken;
 use validator::Validate;
@@ -773,6 +773,10 @@ pub enum CurvyDepositPoolError {
     InvalidReconstructedSecret(String),
     #[error("no Curvy scan secret is stored for PIX allocation {0:?}; its deposit data was never generated here")]
     MissingScanSecret(PixAddressId),
+    /// Nothing of the allocation is left to sweep, but a spent note went to another destination than
+    /// `dst`, or it is not known where it went.
+    #[error("the notes of PIX allocation {id:?} are spent, but not all of them are known to have been paid to {dst}")]
+    PaidElsewhere { id: PixAddressId, dst: Address },
     #[error("PIX deposit data is filed under {actual:?} but the deposit is for {expected:?}")]
     MismatchedDepositData {
         expected: PixAddressId,
@@ -831,6 +835,7 @@ impl CurvyDepositPoolError {
             Self::State(_)
             | Self::InvalidReconstructedSecret(_)
             | Self::MissingScanSecret(_)
+            | Self::PaidElsewhere { .. }
             | Self::WatcherStopped
             | Self::ReconciliationPending
             | Self::Indexer(_)
@@ -1787,12 +1792,18 @@ where
         Err(last_error.expect("at least one cleanup attempt was made").into())
     }
 
-    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String]) -> Result<(), CurvyDepositPoolError> {
-        self.retry_cleanup(|state| state.mark_spent(id, note_ids))
+    fn mark_spent(&self, id: &PixAddressId, note_ids: &[String], dst: &Address) -> Result<(), CurvyDepositPoolError> {
+        self.retry_cleanup(|state| state.mark_spent(id, note_ids, dst))
     }
 
-    fn settle_sweep(&self, id: &PixAddressId, spent_note_ids: &[String]) -> Result<bool, CurvyDepositPoolError> {
-        self.retry_cleanup(|state| state.settle_sweep(id, spent_note_ids))
+    fn settle_sweep(
+        &self,
+        id: &PixAddressId,
+        spent_note_ids: &[String],
+        owner: &BjjPublicKey,
+        dst: &Address,
+    ) -> Result<SettleOutcome, CurvyDepositPoolError> {
+        self.retry_cleanup(|state| state.settle_sweep(id, spent_note_ids, owner, dst))
     }
 
     /// Whether the allocation `id` owns nothing besides its spent notes `spent_note_ids` and is
@@ -1932,9 +1943,29 @@ where
         let mut timed_out = false;
         loop {
             let stored = self.stored_notes(id, key).await?;
+            // Settled by an earlier sweep, whose caller may not have learned of it.
+            if full
+                && stored.is_empty()
+                && let Some(settled) = self
+                    .tracker
+                    .state
+                    .settled_sweep(id)
+                    .map_err(CurvyDepositPoolError::from)?
+                && settled.owner == *key.public()
+            {
+                if settled.dst != dst {
+                    return Err(CurvyDepositPoolError::PaidElsewhere { id: *id, dst }.into());
+                }
+                tracing::info!(allocation = ?id, %dst, "Curvy PIX allocation was already swept");
+                return Ok(());
+            }
             // The deposit may come in several notes. A full sweep takes them together, or what
             // there is of them when the wait ends.
             if stored.unspent.iter().any(has_value) && (!full || timed_out || stored.is_complete()) {
+                self.tracker
+                    .state
+                    .record_withdrawal(id, &stored.unspent_ids(), &dst)
+                    .map_err(CurvyDepositPoolError::from)?;
                 let outcome = self
                     .retry_sweep_lag(std::slice::from_ref(id), || {
                         self.adapter
@@ -1950,7 +1981,7 @@ where
                         .unwrap_or(f64::MAX),
                 );
                 tracing::info!(allocation = ?id, withdrawn = %outcome.withdrawn, %dst, "swept a Curvy PIX allocation");
-                self.mark_spent(id, &outcome.spent_note_ids)?;
+                self.mark_spent(id, &outcome.spent_note_ids, &dst)?;
                 // A note may have arrived during the proof, which nobody watched for.
                 let scanned = self.scan_allocation(id, *key.public()).await;
                 if full {
@@ -1965,12 +1996,12 @@ where
                     let mut spent_note_ids = stored.spent_ids();
                     spent_note_ids.extend(outcome.spent_note_ids);
                     // What is left is withdrawn by a later call.
-                    self.settle_sweep(id, &spent_note_ids)?;
+                    self.settle_sweep(id, &spent_note_ids, key.public(), &dst)?;
                 }
                 return Ok(());
             }
             // Every note with value is spent, by this sweep or by an earlier withdrawal whose
-            // outcome was lost. Where the latter went is not checked.
+            // outcome was lost.
             if full
                 && stored.is_complete()
                 && stored.spent_by(key.public())
@@ -1985,16 +2016,23 @@ where
                     // Read again what the scan has added.
                     continue;
                 }
-                if self.settle_sweep(id, &stored.spent_ids())? {
-                    if !withdrawn {
-                        tracing::info!(allocation = ?id, "Curvy PIX allocation was already swept");
+                match self.settle_sweep(id, &stored.spent_ids(), key.public(), &dst)? {
+                    SettleOutcome::Settled => {
+                        if !withdrawn {
+                            tracing::info!(allocation = ?id, %dst, "Curvy PIX allocation was already swept");
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    SettleOutcome::PaidElsewhere => {
+                        return Err(CurvyDepositPoolError::PaidElsewhere { id: *id, dst }.into());
+                    }
+                    SettleOutcome::Open => {
+                        if self.is_swept_but_unannounced(id, &stored.spent_ids())? {
+                            return Err(StrategyError::CriteriaNotSatisfied);
+                        }
+                        // A note arrived since the store was read: wait until it is committed.
+                    }
                 }
-                if self.is_swept_but_unannounced(id, &stored.spent_ids())? {
-                    return Err(StrategyError::CriteriaNotSatisfied);
-                }
-                // A note arrived since the store was read: wait until it is committed.
             }
             if timed_out {
                 if withdrawn {
@@ -2028,7 +2066,9 @@ where
     ///
     /// An allocation that owns another note with value once the proof has landed, or that was not
     /// paid in full, gets no outcome here: it is added to `alone`, for the caller to sweep. One
-    /// whose deposit was never announced fails with [`StrategyError::CriteriaNotSatisfied`].
+    /// whose deposit was never announced fails with [`StrategyError::CriteriaNotSatisfied`], and one
+    /// with an earlier spent note that may have gone elsewhere with
+    /// [`CurvyDepositPoolError::PaidElsewhere`].
     async fn withdraw_owner_group<'k>(
         &self,
         group: Vec<(PixAddressId, &'k BjjKeypair, StoredNotes)>,
@@ -2040,6 +2080,13 @@ where
             .iter()
             .map(|(id, _, stored)| (*id, &stored.secret, stored.unspent.clone()))
             .collect::<Vec<_>>();
+        for (id, _, stored) in &group {
+            if let Err(error) = self.tracker.state.record_withdrawal(id, &stored.unspent_ids(), &dst) {
+                tracing::error!(allocation = ?id, %error, "could not record a multi-owner Curvy PIX withdrawal; not submitting it");
+                let error = StrategyError::from(CurvyDepositPoolError::from(error));
+                return ids.iter().map(|_| Err(clone_error(&error))).collect();
+            }
+        }
         let maybe_submitted = std::sync::atomic::AtomicBool::new(false);
         let attempt = || async {
             let result = self.adapter.withdraw_owners(owners.clone(), dst).await;
@@ -2098,16 +2145,19 @@ where
         let mut watches = Vec::with_capacity(group.len());
         let mut unsettled = Vec::with_capacity(group.len());
         for (id, key, stored) in &group {
-            let mut spent_note_ids = stored.spent_ids();
-            if let Some(index) = spent.iter().position(|(owner, _)| owner == id) {
-                spent_note_ids.extend(spent.swap_remove(index).1);
-            }
+            let landed = spent
+                .iter()
+                .position(|(owner, _)| owner == id)
+                .map(|index| spent.swap_remove(index).1)
+                .unwrap_or_default();
             let watch = self
-                .mark_spent(id, &spent_note_ids)
+                .mark_spent(id, &landed, &dst)
                 .and_then(|()| self.watch_history(id, *key.public()));
             match watch {
                 Ok(watch) => {
                     watches.push(watch);
+                    let mut spent_note_ids = stored.spent_ids();
+                    spent_note_ids.extend(landed);
                     unsettled.push((id, key, spent_note_ids));
                 }
                 Err(error) => {
@@ -2125,9 +2175,12 @@ where
             return outcomes;
         }
         for (id, key, spent_note_ids) in unsettled {
-            match self.settle_sweep(id, &spent_note_ids) {
-                Ok(true) => outcomes.push(Ok((*id, ()))),
-                Ok(false) => match self.is_swept_but_unannounced(id, &spent_note_ids) {
+            match self.settle_sweep(id, &spent_note_ids, key.public(), &dst) {
+                Ok(SettleOutcome::Settled) => outcomes.push(Ok((*id, ()))),
+                Ok(SettleOutcome::PaidElsewhere) => {
+                    outcomes.push(Err(CurvyDepositPoolError::PaidElsewhere { id: *id, dst }.into()));
+                }
+                Ok(SettleOutcome::Open) => match self.is_swept_but_unannounced(id, &spent_note_ids) {
                     Ok(true) => outcomes.push(Err(StrategyError::CriteriaNotSatisfied)),
                     Ok(false) => alone.push((*id, *key)),
                     Err(error) => outcomes.push(Err(error.into())),
@@ -2369,8 +2422,21 @@ struct StoredNotes {
 }
 
 impl StoredNotes {
+    fn is_empty(&self) -> bool {
+        self.unspent.is_empty() && self.spent.is_empty()
+    }
+
     fn spent_ids(&self) -> Vec<String> {
         self.spent.iter().map(committed_note_id).collect()
+    }
+
+    /// The notes a withdrawal can take.
+    fn unspent_ids(&self) -> Vec<String> {
+        self.unspent
+            .iter()
+            .filter(|note| has_value(note))
+            .map(committed_note_id)
+            .collect()
     }
 
     /// What the notes are worth together, spent ones included.
@@ -2702,6 +2768,11 @@ where
     /// A full sweep of an allocation whose deposit was never announced, such as one of an earlier
     /// version, withdraws what there is and fails with [`StrategyError::CriteriaNotSatisfied`]
     /// until that time has passed since this version first opened its store.
+    ///
+    /// `Ok` for a full sweep means that the whole deposit went to `dst`, also if an earlier call did
+    /// part or all of it. If a spent note went to another destination, or it is not known where it
+    /// went, as for one an earlier version withdrew, the sweep takes what is left and fails with
+    /// [`CurvyDepositPoolError::PaidElsewhere`].
     ///
     /// `Ok` for a full sweep covers every note the index shows after the last withdrawal. A payment
     /// on top of the deposit that the index shows only later cannot be swept, since the key is gone
